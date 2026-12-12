@@ -21,6 +21,10 @@ const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, imp
 const METSERVICE_SIGNED = fixture('cap-metservice-orange.xml');
 const WATCH = fixture('cap-metservice-watch.xml');
 const NEMA = fixture('cap-nema-tsunami.xml');
+// A Strong Wind Watch that MetService sent on 24 October 2026, four days after the certificate it signs with expired, and a Heavy Rain
+// Watch of 10 February 2021, from when its signing certificate was issued by a public authority (Sectigo)
+const LAPSED = fixture('cap-metservice-expired-certificate.xml');
+const FROM_2021 = fixture('cap-metservice-2021.xml');
 const SIGNATURE = /<Signature[\s\S]*<\/Signature>/;
 // The same alert without its signature, for what is not about the signature
 const METSERVICE = METSERVICE_SIGNED.replace(SIGNATURE, '');
@@ -324,6 +328,33 @@ test('a signature that matches, with a certificate that was out of date when the
     assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2026-10-20T22:45:56Z') }).state, 'valid', 'on its last second');
     assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2026-10-20T22:45:57Z') }).state, 'expired');
     assert.equal(describeSignature(late), 'Signature matches the alert, but the certificate was out of date when it was sent (valid until 2026-10-20)');
+});
+
+test('an alert that MetService signed with a certificate that had lapsed matches, says so, and is shown', async () => {
+    const sent = new Date('2026-10-24T07:24:28Z');
+    const result = verifySignature(LAPSED, { at: sent });
+    assert.equal(result.state, 'expired');
+    assert.equal(result.reason, 'the certificate had expired');
+    assert.equal(result.notAfter, '2026-10-20T22:45:56.000Z', 'the certificate of April, still in use');
+    const alert = parseCapAlert(LAPSED, { now: sent })!;
+    assert.equal(alert.signature.state, 'expired');
+    assert.equal(alert.infos[0].headline, 'Strong Wind Watch');
+    const features = await featuresOf(LAPSED, sent);
+    assert.ok(features.length >= 1, 'the alert is shown');
+    assert.match(String(features[features.length - 1].properties.remarks), /Signature: Signature matches the alert, but the certificate was out of date when it was sent \(valid until 2026-10-20\)/);
+    const element = (features[features.length - 1].properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap;
+    assert.equal(element._attributes.signature, 'expired');
+    assert.equal(element._attributes.certificateExpires, '2026-10-20T22:45:56.000Z');
+});
+
+test('an alert of 2021, from when MetService used a certificate from a public authority, matches', () => {
+    const sent = new Date('2021-02-09T20:12:06Z');
+    const result = verifySignature(FROM_2021, { at: sent });
+    assert.equal(result.state, 'valid');
+    assert.equal(result.subject, 'CN=cap.metservice.com');
+    assert.equal(result.notAfter, '2021-05-25T23:59:59.000Z');
+    assert.equal(verifySignature(FROM_2021, { at: new Date('2021-06-01T00:00:00Z') }).state, 'expired');
+    assert.equal(parseCapAlert(FROM_2021, { now: NOW })?.signature.state, 'valid', 'read years later, checked as of when it was sent');
 });
 
 test('how long the certificate has to run is told in days, and is negative once it has expired', () => {
