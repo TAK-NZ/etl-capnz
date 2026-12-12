@@ -3,6 +3,7 @@ import { Type, TSchema } from '@sinclair/typebox';
 import ETL, { Event, SchemaType, handler as internal, local, DataFlowType, InvocationType } from '@tak-ps/etl';
 import { activeInfos, colourOf, inForce, parseCapAlert, primaryInfos, skipReason } from './cap.js';
 import type { CapAlert, CapArea, CapInfo } from './cap.js';
+import { describeSignature } from './cap-signature.js';
 
 // NZ timezone formatters. `timeZone: 'Pacific/Auckland'` handles the NZST/NZDT
 // daylight saving transition automatically - do not hardcode a +12/+13 offset.
@@ -110,7 +111,15 @@ const Environment = Type.Object({
     Retries: Type.Number({
         default: 2,
         description: 'Number of retry attempts on failure'
-    })
+    }),
+    TrustedSigners: Type.Optional(Type.Array(Type.Object({
+        name: Type.String({ description: 'Who the key belongs to, as the Alert tab says it, e.g. MetService' }),
+        fingerprint: Type.String({
+            description: 'SHA-256 of the signer\'s certificate or of its public key, in hex. The task logs both for a signed alert it does not trust yet'
+        })
+    }), {
+        description: 'Signers whose signature makes an alert "verified". A signature is checked against the alert either way, but only these say who made it'
+    }))
 });
 
 type SupportedGeometry = { type: 'Point'; coordinates: number[] } | { type: 'LineString'; coordinates: number[][] } | { type: 'Polygon'; coordinates: number[][][] };
@@ -509,6 +518,20 @@ export default class Task extends ETL {
         }
     }
 
+    /** Say what is known of the signature in the log, and for a signature that is not trusted yet, which fingerprint to trust */
+    private logSignature(alert: CapAlert): void {
+        const { signature } = alert;
+        if (signature.state === 'none') return;
+        const detail = `${describeSignature(signature)}${signature.reason ? ` (${signature.reason})` : ''}`;
+        if (signature.state === 'invalid') {
+            console.warn(`not ok - alert ${alert.identifier}: ${detail}`);
+        } else {
+            console.log(`ok - alert ${alert.identifier}: ${detail}`);
+        }
+        if (signature.state === 'untrusted' || signature.state === 'expired') {
+            console.log(`ok - signer of ${alert.identifier}: ${signature.subject}; certificate sha256 ${signature.certificateFingerprint}; key sha256 ${signature.keyFingerprint}`);
+        }
+    }
     /** The remarks of an alert for a person in ATAK, who sees no tab: the text of the alert and when */
     private alertRemarks(alert: CapAlert, info: CapInfo, now: Date): string {
         const sentUTC = new Date(alert.sent).toISOString();
@@ -528,7 +551,8 @@ export default class Task extends ETL {
             ...(expiresUTC ? ['Expires (NZ): ' + formatNZLocalTime(info.expires as string, now)] : []),
             'Sent (UTC): ' + sentUTC,
             ...(onsetUTC ? ['Onset (UTC): ' + onsetUTC] : []),
-            ...(expiresUTC ? ['Expires (UTC): ' + expiresUTC] : [])
+            ...(expiresUTC ? ['Expires (UTC): ' + expiresUTC] : []),
+            ...(alert.signature.state !== 'none' ? ['', 'Signature: ' + describeSignature(alert.signature)] : [])
         ].filter(r => r.trim()).join('\n');
     }
     /**
@@ -574,7 +598,8 @@ export default class Task extends ETL {
                         ...(onsetUTC ? { onsetUTC, onsetLocal: formatNZLocalTime(info.onset as string, now) } : {}),
                         ...(expiresUTC ? { expiresUTC, expiresLocal: formatNZLocalTime(info.expires as string, now) } : {}),
                         web: info.web,
-                        areaDesc: area?.areaDesc ?? ''
+                        areaDesc: area?.areaDesc ?? '',
+                        signature: alert.signature.state
                     },
                     remarks: this.alertRemarks(alert, info, now),
                     archived: false
@@ -671,11 +696,12 @@ export default class Task extends ETL {
         for (const alertUrl of alertUrls) {
             try {
                 const capRes = await this.fetchWithRetry(new URL(alertUrl), headers, env.Timeout, env.Retries);
-                const alert = parseCapAlert(await capRes.text());
+                const alert = parseCapAlert(await capRes.text(), { trusted: env.TrustedSigners, now });
                 if (!alert) {
                     console.log(`Skipping ${alertUrl}: not a CAP alert`);
                     continue;
                 }
+                this.logSignature(alert);
                 alerts.push(alert);
             } catch (error) {
                 console.error(`Error reading CAP alert ${alertUrl}:`, error);

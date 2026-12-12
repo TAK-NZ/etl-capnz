@@ -1,4 +1,6 @@
 import { XMLParser } from 'fast-xml-parser';
+import { verifySignature } from './cap-signature.js';
+import type { SignatureResult, TrustedSigner } from './cap-signature.js';
 
 /**
  * Reading a CAP alert, and what is made of it for the Alert tab of cloudtak-plugin-capnz: the signature of the alert is
@@ -56,6 +58,7 @@ export interface CapAlert {
     scope: string;
     references: CapReference[];
     infos: CapInfo[];
+    signature: SignatureResult;
 }
 
 type Node = Record<string, unknown>;
@@ -136,7 +139,7 @@ export function parseReferences(value: string): CapReference[] {
  * Read a CAP alert. Returns undefined for a document that is not one, or one without the fields CAP requires
  * (`identifier`, `sender` and `sent`, and an `<info>`).
  */
-export function parseCapAlert(xml: string): CapAlert | undefined {
+export function parseCapAlert(xml: string, opts: { trusted?: TrustedSigner[]; now?: Date } = {}): CapAlert | undefined {
     const parsed = makeParser().parse(xml) as Node;
     const alert = parsed.alert;
     if (!isNode(alert)) return undefined;
@@ -153,7 +156,8 @@ export function parseCapAlert(xml: string): CapAlert | undefined {
         msgType: text(alert.msgType),
         scope: text(alert.scope),
         references: parseReferences(text(alert.references)),
-        infos
+        infos,
+        signature: verifySignature(xml, opts)
     };
 }
 

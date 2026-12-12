@@ -9,6 +9,7 @@ process.env.ETL_LAYER = process.env.ETL_LAYER || '1';
 process.env.ETL_TOKEN = process.env.ETL_TOKEN || 'etl.test-token';
 
 const { activeInfos, colourOf, inForce, parseCapAlert, parseReferences, primaryInfos, skipReason } = await import('../cap.js');
+const { describeSignature, verifySignature } = await import('../cap-signature.js');
 const { default: Task } = await import('../task.js');
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -17,6 +18,9 @@ const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, imp
 // 30 July 2025 that NEMA released under the Official Information Act (OIA-2025/26-0064)
 const METSERVICE = fixture('cap-metservice-orange.xml');
 const NEMA = fixture('cap-nema-tsunami.xml');
+// The MetService alert signed with a key that was made for the test and thrown away, in the way MetService signs
+const SIGNED = fixture('cap-metservice-orange-signed.xml');
+const TEST_CERT_SHA256 = '65:FD:7D:BF:9F:00:7D:C5:EB:62:C9:8C:2A:5E:06:FA:3A:BA:50:BD:A5:C8:7D:5E:BD:A9:2F:F3:0A:03:CE:10';
 
 // 2026-12-12 09:00 NZDT, inside the validity of the test certificate (12 Dec 2026 to 12 Dec 2027) and a day into it
 const NOW = new Date('2026-12-13T08:00:00Z');
@@ -59,8 +63,8 @@ const MULTI = synthetic({
 </info>`
 });
 
-const alertOf = (xml: string) => {
-    const alert = parseCapAlert(xml);
+const alertOf = (xml: string, trusted?: Array<{ name: string; fingerprint: string }>) => {
+    const alert = parseCapAlert(xml, { trusted, now: NOW });
     assert.ok(alert, 'is an alert');
     return alert;
 };
@@ -88,6 +92,7 @@ test('MetService: the alert is read with its parameters, reference, area and pol
     assert.equal(info.areas[0].areaDesc, 'Taranaki north of about Eltham, also the King Country');
     assert.equal(info.areas[0].polygons.length, 1);
     assert.equal(info.areas[0].polygons[0].split(' ').length, 248);
+    assert.equal(alert.signature.state, 'none');
 });
 
 test('NEMA: an Emergency Mobile Alert has no onset, no instruction and one area of 46 polygons', () => {
@@ -192,11 +197,118 @@ test('a colour that is not a hex colour is not used', () => {
     assert.equal(colourOf(info), undefined);
 });
 
+// Signatures -------------------------------------------------------------------------------------------------------------------
+
+test('an alert that is not signed says so', () => {
+    assert.equal(verifySignature(METSERVICE).state, 'none');
+    assert.equal(describeSignature({ state: 'none' }), 'Not signed');
+});
+
+test('a signature that matches, from a signer nobody has said to trust, proves the text was not changed and nothing else', () => {
+    const result = verifySignature(SIGNED, { now: NOW });
+    assert.equal(result.state, 'untrusted');
+    assert.equal(result.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
+    assert.match(result.keyFingerprint ?? '', /^[0-9a-f]{64}$/);
+    assert.match(result.subject ?? '', /cap\.signer\.test\.invalid/);
+    assert.equal(result.signer, undefined);
+    assert.match(describeSignature(result), /signer is not confirmed/);
+});
+
+test('a signature from a signer the task trusts is verified, by the fingerprint of the certificate or of the key', () => {
+    const untrusted = verifySignature(SIGNED, { now: NOW });
+    for (const fingerprint of [TEST_CERT_SHA256, untrusted.certificateFingerprint?.toUpperCase() as string, untrusted.keyFingerprint as string]) {
+        const result = verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Test authority', fingerprint }] });
+        assert.equal(result.state, 'verified', fingerprint);
+        assert.equal(result.signer, 'Test authority');
+    }
+    assert.equal(describeSignature(verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] })), 'Verified, signed by Test authority');
+});
+
+test('a fingerprint that is not the signer\'s trusts nothing', () => {
+    const result = verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Someone else', fingerprint: 'AA:BB:CC' }, { name: 'Empty', fingerprint: '' }] });
+    assert.equal(result.state, 'untrusted');
+});
+
+test('a trusted certificate that is outside its dates is expired', () => {
+    const trusted = [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }];
+    for (const now of [new Date('2028-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z')]) {
+        const result = verifySignature(SIGNED, { now, trusted });
+        assert.equal(result.state, 'expired', now.toISOString());
+        assert.equal(result.signer, 'Test authority');
+    }
+    assert.match(describeSignature({ state: 'expired', signer: 'Test authority' }), /certificate of Test authority has expired/);
+});
+
+test('an alert that was changed after it was signed does not match its signature', () => {
+    const changes: Array<[string, (xml: string) => string]> = [
+        ['the description', xml => xml.replace('80 to 110 mm', '8 to 11 mm')],
+        ['the instruction', xml => xml.replace('Avoid low-lying areas', 'Ignore low-lying areas')],
+        ['the expiry', xml => xml.replace('2026-04-19T05:00:00+12:00', '2026-04-17T05:00:00+12:00')],
+        ['the identifier', xml => xml.replace('severeweather.nz.20260417084015053.11</identifier>', 'severeweather.nz.20260417084015053.12</identifier>')],
+        ['the area', xml => xml.replace('Taranaki north of about Eltham', 'Somewhere else')],
+        ['the status', xml => xml.replace('<status>Actual</status>', '<status>Test</status>')],
+        ['the signature value', xml => xml.replace(/(<SignatureValue>)(.)/, (_m, a, b) => `${a}${b === 'A' ? 'B' : 'A'}`)],
+        ['the digest', xml => xml.replace(/(<DigestValue>)(.)/, (_m, a, b) => `${a}${b === 'A' ? 'B' : 'A'}`)]
+    ];
+    for (const [what, change] of changes) {
+        const changed = change(SIGNED);
+        assert.notEqual(changed, SIGNED, `the test changes ${what}`);
+        const result = verifySignature(changed, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] });
+        assert.equal(result.state, 'invalid', what);
+        assert.equal(result.signer, undefined, `${what}: a trusted signer does not make a changed alert verified`);
+    }
+    assert.match(describeSignature({ state: 'invalid' }), /DOES NOT MATCH/);
+});
+
+test('a signature copied onto another alert does not match it', () => {
+    const signature = SIGNED.match(/<Signature[\s\S]*<\/Signature>/)?.[0] as string;
+    const forged = NEMA.replace('</alert>', `${signature}</alert>`);
+    assert.equal(verifySignature(forged, { now: NOW }).state, 'invalid');
+});
+
+test('a signed alert moved inside another document is not accepted', () => {
+    const wrapped = `<?xml version="1.0"?><envelope>${SIGNED.replace(/^<\?xml[^>]*\?>\s*/, '')}</envelope>`;
+    const result = verifySignature(wrapped, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] });
+    assert.notEqual(result.state, 'verified');
+    assert.notEqual(result.state, 'untrusted');
+});
+
+test('a second signature, or one that is not a child of the alert, is not accepted', () => {
+    const signature = SIGNED.match(/<Signature[\s\S]*<\/Signature>/)?.[0] as string;
+    assert.equal(verifySignature(SIGNED.replace('</alert>', `${signature}</alert>`), { now: NOW }).state, 'unverified');
+    const nested = METSERVICE.replace('</info>', `${signature}</info>`);
+    assert.equal(verifySignature(nested, { now: NOW }).state, 'unverified');
+});
+
+test('a signature with a weak algorithm, or one that covers a part of the alert, is not checked', () => {
+    const sha1 = SIGNED.replace('xmldsig-more#rsa-sha256', 'xmldsig#rsa-sha1');
+    assert.equal(verifySignature(sha1, { now: NOW }).state, 'unverified');
+    assert.match(verifySignature(sha1, { now: NOW }).reason ?? '', /algorithm/);
+    const weakDigest = SIGNED.replace('xmlenc#sha256', 'xmldsig#sha1');
+    assert.equal(verifySignature(weakDigest, { now: NOW }).state, 'unverified');
+    const part = SIGNED.replace('<Reference URI="">', '<Reference URI="#info">');
+    assert.equal(verifySignature(part, { now: NOW }).state, 'unverified');
+});
+
+test('a signature that cannot be read is unverified, and nothing throws', () => {
+    assert.equal(verifySignature(SIGNED.replace(/<X509Certificate>[\s\S]*<\/X509Certificate>/, ''), { now: NOW }).state, 'unverified');
+    assert.equal(verifySignature(SIGNED.replace(/(<X509Certificate>)[\s\S]*(<\/X509Certificate>)/, '$1not a certificate$2'), { now: NOW }).state, 'unverified');
+    assert.equal(verifySignature('<alert><broken></alert>', { now: NOW }).state, 'unverified');
+    assert.equal(verifySignature('', { now: NOW }).state, 'unverified');
+});
+
+test('the signature state is on the alert', () => {
+    const alert = alertOf(SIGNED, [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }]);
+    assert.equal(alert.signature.state, 'verified');
+    assert.equal(alert.signature.signer, 'Test authority');
+    assert.equal(alert.signature.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
+    assert.match(String(alert.signature.subject), /TEST ONLY/);
+});
 // Features ---------------------------------------------------------------------------------------------------------------------
 
-const featuresOf = async (xml: string, now = NOW) => {
+const featuresOf = async (xml: string, now = NOW, trusted?: Array<{ name: string; fingerprint: string }>) => {
     const task = await Task.init();
-    const alert = alertOf(xml);
+    const alert = alertOf(xml, trusted);
     return task.alertFeatures(alert, { infos: activeInfos(alert, now).length ? activeInfos(alert, now) : alert.infos, now });
 };
 
@@ -264,10 +376,22 @@ test('one polygon that is not valid does not take the alert\'s other polygons wi
     assert.equal(features[0].id, 'synthetic.1', 'one valid polygon keeps the plain identifier');
 });
 
-test('the remarks give the text of the alert, and when', async () => {
-    const remarks = String((await featuresOf(METSERVICE, NOW))[1].properties.remarks);
-    assert.match(remarks, /^Description: Expect 80 to 110 mm of rain/);
-    assert.match(remarks, /Instruction: Action: Clear your drains/);
-    assert.match(remarks, /Urgency: Future/);
-    assert.ok(!remarks.includes('Signature'));
+test('the remarks say what is known of the signature, and no longer a certificate the task did not read', async () => {
+    const features = await featuresOf(SIGNED, NOW, [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }]);
+    const remarks = String(features[1].properties.remarks);
+    assert.match(remarks, /Signature: Verified, signed by Test authority/);
+    assert.ok(!remarks.includes('Fingerprint:'));
+    assert.ok(!remarks.includes('2025-10-23'), 'no certificate date that was made up');
+    const unsigned = String((await featuresOf(METSERVICE, NOW))[1].properties.remarks);
+    assert.ok(!unsigned.includes('Signature'));
+    assert.match(unsigned, /^Description: Expect 80 to 110 mm of rain/);
+    assert.match(unsigned, /Instruction: Action: Clear your drains/);
+});
+
+test('a changed alert is still shown, with the signature said to be wrong', async () => {
+    const changed = SIGNED.replace('80 to 110 mm', '8 to 11 mm');
+    const features = await featuresOf(changed, NOW);
+    assert.equal(features.length, 2);
+    assert.match(String(features[1].properties.remarks), /DOES NOT MATCH/);
+    assert.equal((features[1].properties.metadata as Record<string, unknown>).signature, 'invalid');
 });

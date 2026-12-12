@@ -29,6 +29,8 @@
     "dependencies": {
         "@sinclair/typebox": "^0.34.52",
         "@tak-ps/etl": "^11.4.1",
-        "fast-xml-parser": "^5.12.1"
+        "@xmldom/xmldom": "^0.9.12",
+        "fast-xml-parser": "^5.12.1",
+        "xml-crypto": "^6.4.0"
     }
 }
