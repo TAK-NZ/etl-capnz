@@ -204,6 +204,13 @@ export function primaryInfos(infos: CapInfo[]): CapInfo[] {
     return infos.filter(i => i.language === language);
 }
 
+const SEVERITY_COLOURS: Record<string, { hex: string; name: string }> = {
+    Minor: { hex: '#FFEB18', name: 'Yellow' },
+    Moderate: { hex: '#FF8918', name: 'Orange' },
+    Severe: { hex: '#FF181E', name: 'Red' },
+    Extreme: { hex: '#8B0000', name: 'Dark red' }
+};
+
 const COLOUR_NAMES: Record<string, string> = {
     red: '#FF0000',
     orange: '#FF8918',
@@ -217,12 +224,21 @@ export function parameter(info: CapInfo, name: string): string | undefined {
 }
 
 /**
- * The colour of an alert: the one the publisher gives (`ColourCodeHex`, else `ColourCode`). An alert with neither has none.
+ * The colour of an alert: the one the publisher gives (`ColourCodeHex`, else `ColourCode`), else the one of its CAP severity on
+ * the scale MetService uses. An alert with neither has none.
  */
 export function colourOf(info: CapInfo): { hex: string; name?: string } | undefined {
     const hex = parameter(info, 'ColourCodeHex');
     const name = parameter(info, 'ColourCode');
     if (hex && /^#[0-9a-f]{6}$/i.test(hex)) return { hex: hex.toUpperCase(), name };
     if (name && COLOUR_NAMES[name.toLowerCase()]) return { hex: COLOUR_NAMES[name.toLowerCase()], name };
-    return undefined;
+    const bySeverity = SEVERITY_COLOURS[info.severity];
+    return bySeverity ? { hex: bySeverity.hex, name: bySeverity.name } : undefined;
+}
+
+/** The CAP-NZ definition of a high-priority alert (section 4.2): immediate or expected, extreme or severe, observed or likely */
+export function isHighPriority(info: CapInfo): boolean {
+    return ['Immediate', 'Expected'].includes(info.urgency)
+        && ['Extreme', 'Severe'].includes(info.severity)
+        && ['Observed', 'Likely'].includes(info.certainty);
 }

@@ -4,6 +4,7 @@ import ETL, { Event, SchemaType, handler as internal, local, DataFlowType, Invoc
 import { activeInfos, colourOf, inForce, parseCapAlert, primaryInfos, skipReason } from './cap.js';
 import type { CapAlert, CapArea, CapInfo } from './cap.js';
 import { describeSignature } from './cap-signature.js';
+import { buildCapElement, parseFeedMeta } from './cap-element.js';
 
 // NZ timezone formatters. `timeZone: 'Pacific/Auckland'` handles the NZST/NZDT
 // daylight saving transition automatically - do not hardcode a +12/+13 offset.
@@ -561,8 +562,9 @@ export default class Task extends ETL {
      * one that can be selected, and holds every info block of the alert (so every language), whichever polygon is selected.
      * An alert without a polygon is a point, at the centre of its first circle, else at the centre of New Zealand.
      */
-    alertFeatures(alert: CapAlert, ctx: { infos: CapInfo[]; now: Date }): AlertFeature[] {
+    alertFeatures(alert: CapAlert, ctx: { infos: CapInfo[]; now: Date; feed?: { title?: string; rights?: string } }): AlertFeature[] {
         const { now } = ctx;
+        const element = buildCapElement(alert, { infos: ctx.infos, feed: ctx.feed });
         const primary = primaryInfos(ctx.infos);
         const sentUTC = new Date(alert.sent).toISOString();
         const sentLocal = formatNZLocalTime(alert.sent, now);
@@ -643,6 +645,7 @@ export default class Task extends ETL {
                     ...properties,
                     icon: this.getEventIcon(info.event, info.categories[0], info.severity, info.headline),
                     metadata: { ...properties.metadata, isCenter: true },
+                    extensions: { cap: element },
                     ...link(`${id}-center`, info)
                 },
                 geometry: { type: 'Point', coordinates: this.calculatePolygonCentroid(coordinates) }
@@ -660,6 +663,7 @@ export default class Task extends ETL {
             properties: {
                 ...properties,
                 icon: this.getEventIcon(info.event, info.categories[0], info.severity, info.headline),
+                extensions: { cap: element },
                 ...link(alert.identifier, info),
                 style: colour ? {
                     stroke: colour,
@@ -690,6 +694,7 @@ export default class Task extends ETL {
         const alertUrls = await this.parseFeed(feedText);
         console.log(`Found ${alertUrls.length} CAP alerts in feed`);
 
+        const feedMeta = parseFeedMeta(feedText);
         const now = new Date();
         // Read every alert first: a message that an update or a cancel names is replaced, and only the whole list says which
         const alerts: CapAlert[] = [];
@@ -724,7 +729,7 @@ export default class Task extends ETL {
                     console.log(`Skipping expired alert ${alert.identifier}`);
                     continue;
                 }
-                fc.features.push(...this.alertFeatures(alert, { infos, now }));
+                fc.features.push(...this.alertFeatures(alert, { infos, now, feed: feedMeta }));
             } catch (error) {
                 console.error(`Error processing CAP alert ${alert.identifier}:`, error);
             }

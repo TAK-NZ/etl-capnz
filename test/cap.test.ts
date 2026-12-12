@@ -8,8 +8,9 @@ process.env.ETL_API = process.env.ETL_API || 'http://localhost:5001';
 process.env.ETL_LAYER = process.env.ETL_LAYER || '1';
 process.env.ETL_TOKEN = process.env.ETL_TOKEN || 'etl.test-token';
 
-const { activeInfos, colourOf, inForce, parseCapAlert, parseReferences, primaryInfos, skipReason } = await import('../cap.js');
+const { activeInfos, colourOf, inForce, isHighPriority, parseCapAlert, parseReferences, primaryInfos, skipReason } = await import('../cap.js');
 const { describeSignature, verifySignature } = await import('../cap-signature.js');
+const { CAP_ELEMENT_VERSION, buildCapElement, parseFeedMeta } = await import('../cap-element.js');
 const { default: Task } = await import('../task.js');
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -187,14 +188,101 @@ test('the markers are made from the English info, else the first, and the others
     assert.deepEqual(primaryInfos([]), []);
 });
 
-test('the colour is the publisher\'s: the hex, else the name of it, and none when there is neither', () => {
+test('the colour is the publisher\'s, else the one of the severity on the MetService scale', () => {
     assert.deepEqual(colourOf(alertOf(METSERVICE).infos[0]), { hex: '#FF8918', name: 'Orange' });
     assert.deepEqual(colourOf(alertOf(MULTI).infos[0]), { hex: '#FF0000', name: 'Red' }, 'a colour name without a hex');
-    assert.equal(colourOf(alertOf(NEMA).infos[0]), undefined, 'NEMA gives none');
+    const severity = (value: string) => colourOf({ ...alertOf(synthetic()).infos[0], severity: value });
+    assert.deepEqual(severity('Minor'), { hex: '#FFEB18', name: 'Yellow' });
+    assert.deepEqual(severity('Moderate'), { hex: '#FF8918', name: 'Orange' });
+    assert.deepEqual(severity('Severe'), { hex: '#FF181E', name: 'Red' });
+    assert.deepEqual(severity('Extreme'), { hex: '#8B0000', name: 'Dark red' });
+    assert.equal(severity('Unknown'), undefined);
 });
+
 test('a colour that is not a hex colour is not used', () => {
     const info = { ...alertOf(synthetic()).infos[0], parameters: [{ name: 'ColourCodeHex', value: 'red; background: url(x)' }] };
-    assert.equal(colourOf(info), undefined);
+    assert.deepEqual(colourOf(info), { hex: '#FF8918', name: 'Orange' });
+});
+
+test('high priority is the CAP-NZ definition: urgent, severe and certain', () => {
+    assert.equal(isHighPriority(alertOf(NEMA).infos[0]), true);
+    assert.equal(isHighPriority(alertOf(METSERVICE).infos[0]), false);
+    const base = alertOf(synthetic()).infos[0];
+    assert.equal(isHighPriority({ ...base, urgency: 'Expected', severity: 'Extreme', certainty: 'Likely' }), true);
+    for (const change of [{ urgency: 'Future' }, { severity: 'Moderate' }, { certainty: 'Possible' }]) {
+        assert.equal(isHighPriority({ ...base, urgency: 'Immediate', severity: 'Severe', certainty: 'Observed', ...change }), false, JSON.stringify(change));
+    }
+});
+
+test('the feed names the channel and says what it is licensed under', () => {
+    const rss = `<rss version="2.0"><channel><title>Metservice Public CAP Alerts</title><link>https://www.metservice.com</link>
+<copyright>Copyright Meteorological Service of New Zealand Limited, 2026. Licensed under Creative Commons BY 4.0.</copyright></channel></rss>`;
+    assert.deepEqual(parseFeedMeta(rss), { title: 'Metservice Public CAP Alerts', rights: 'Copyright Meteorological Service of New Zealand Limited, 2026. Licensed under Creative Commons BY 4.0.' });
+    const atom = '<feed xmlns="http://www.w3.org/2005/Atom"><title>CAP quakes</title><rights>Copyright Earth Sciences New Zealand</rights></feed>';
+    assert.deepEqual(parseFeedMeta(atom), { title: 'CAP quakes', rights: 'Copyright Earth Sciences New Zealand' });
+    assert.deepEqual(parseFeedMeta('<rss version="2.0"><channel><title>New Zealand Emergency Mobile Alert feed</title></channel></rss>'), { title: 'New Zealand Emergency Mobile Alert feed' });
+    assert.deepEqual(parseFeedMeta('not xml at all'), {});
+});
+
+test('the element of the MetService alert has its colour, next update, chance of upgrade and what it replaces', () => {
+    const alert = alertOf(METSERVICE);
+    const element = buildCapElement(alert, { infos: alert.infos, feed: { title: 'Metservice Public CAP Alerts', rights: 'CC BY 4.0' } });
+    assert.equal(element._attributes.version, CAP_ELEMENT_VERSION);
+    assert.equal(element._attributes.identifier, alert.identifier);
+    assert.equal(element._attributes.msgType, 'Update');
+    assert.equal(element._attributes.sent, '2026-04-17T08:40:15.000Z');
+    assert.equal(element._attributes.highPriority, false);
+    assert.equal(element._attributes.signature, 'none');
+    assert.equal(element._attributes.channel, 'Metservice Public CAP Alerts');
+    assert.equal(element._attributes.rights, 'CC BY 4.0');
+    assert.deepEqual(element.reference?.map(r => r._attributes.identifier), ['2.49.0.0.554.0.severeweather.nz.20260416215217405.9']);
+    assert.equal(element.info.length, 1);
+    const [info] = element.info;
+    assert.equal(info._attributes.colour, '#FF8918');
+    assert.equal(info._attributes.colourName, 'Orange');
+    assert.equal(info._attributes.chanceOfUpgrade, 'Low');
+    assert.equal(info._attributes.nextUpdate, '2026-04-17T22:00:00.000Z');
+    assert.equal(info._attributes.onset, '2026-04-17T22:00:00.000Z');
+    assert.equal(info._attributes.expires, '2026-04-18T17:00:00.000Z');
+    assert.equal(info._attributes.responseType, 'Monitor');
+    assert.equal(info.headline?._text, 'Heavy Rain Warning - Orange');
+    assert.equal(info.instruction?._text, alert.infos[0].instruction, 'the instruction is passed on as written');
+    assert.deepEqual(info.area?.map(a => a._attributes), [{ description: 'Taranaki north of about Eltham, also the King Country', polygons: 1, circles: 0 }]);
+});
+
+test('the element of the NEMA alert is high priority, has the whole text, and the names of its 46 zones', () => {
+    const alert = alertOf(NEMA);
+    const element = buildCapElement(alert, { infos: alert.infos });
+    assert.equal(element._attributes.highPriority, true);
+    assert.equal(element.info[0].description?._text, alert.infos[0].description, 'the text is passed on as written');
+    assert.equal(element.info[0].instruction, undefined);
+    assert.equal(element.info[0]._attributes.colour, '#FF181E', 'no colour is given, so the one of its severity');
+    assert.equal(element.info[0]._attributes.effective, '2025-07-30T04:13:11.000Z');
+    assert.equal(element.info[0]._attributes.onset, undefined);
+    assert.equal(element.info[0].area?.[0]._attributes.polygons, 46);
+    // The polygons are the marker's geometry. They are not sent again
+    assert.ok(JSON.stringify(element).length < 8000, `${JSON.stringify(element).length} bytes`);
+    assert.ok(!JSON.stringify(element).includes('-37.99447'));
+});
+
+test('the element holds every info block, each with its language and areas', () => {
+    const alert = alertOf(MULTI);
+    const element = buildCapElement(alert, { infos: alert.infos });
+    assert.deepEqual(element.info.map(i => i._attributes.language), ['en-NZ', 'mi-NZ']);
+    assert.equal(element.info[0]._attributes.category, 'Met,Safety');
+    assert.equal(element.info[0]._attributes.eventCode, 'CAP-NZ:flood');
+    assert.equal(element.info[0]._attributes.responseType, 'Prepare,Monitor');
+    assert.equal(element.info[0].area?.length, 2);
+    assert.equal(element.info[1].headline?._text, 'Te waipuke e tūmanakohia ana');
+    assert.deepEqual(JSON.parse(JSON.stringify(element)), element);
+});
+
+test('a text longer than any alert has is shortened, and shorter text is not touched', () => {
+    const alert = alertOf(synthetic({ info: `<info><category>Other</category><event>x</event><urgency>Past</urgency><severity>Minor</severity><certainty>Observed</certainty>
+<headline>h</headline><description>${'word '.repeat(10000)}</description><area><areaDesc>a</areaDesc></area></info>` }));
+    const text = buildCapElement(alert, { infos: alert.infos }).info[0].description?._text ?? '';
+    assert.ok(text.length <= 20000);
+    assert.ok(text.endsWith('…'));
 });
 
 // Signatures -------------------------------------------------------------------------------------------------------------------
@@ -297,19 +385,22 @@ test('a signature that cannot be read is unverified, and nothing throws', () => 
     assert.equal(verifySignature('', { now: NOW }).state, 'unverified');
 });
 
-test('the signature state is on the alert', () => {
+test('the signature state is on the alert and in the element', () => {
     const alert = alertOf(SIGNED, [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }]);
     assert.equal(alert.signature.state, 'verified');
-    assert.equal(alert.signature.signer, 'Test authority');
-    assert.equal(alert.signature.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
-    assert.match(String(alert.signature.subject), /TEST ONLY/);
+    const element = buildCapElement(alert, { infos: alert.infos });
+    assert.equal(element._attributes.signature, 'verified');
+    assert.equal(element._attributes.signer, 'Test authority');
+    assert.equal(element._attributes.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
+    assert.match(String(element._attributes.signerSubject), /TEST ONLY/);
 });
+
 // Features ---------------------------------------------------------------------------------------------------------------------
 
 const featuresOf = async (xml: string, now = NOW, trusted?: Array<{ name: string; fingerprint: string }>) => {
     const task = await Task.init();
     const alert = alertOf(xml, trusted);
-    return task.alertFeatures(alert, { infos: activeInfos(alert, now).length ? activeInfos(alert, now) : alert.infos, now });
+    return task.alertFeatures(alert, { infos: activeInfos(alert, now).length ? activeInfos(alert, now) : alert.infos, now, feed: { title: 'A feed' } });
 };
 
 test('MetService: a polygon marker and a centre point, styled in the alert\'s colour', async () => {
@@ -330,25 +421,38 @@ test('MetService: a polygon marker and a centre point, styled in the alert\'s co
     assert.deepEqual(centre.properties.links, [{ uid: centre.id, relation: 'r-u', mime: 'text/html', url: 'https://metservice.com/warnings/home', remarks: 'CAP Alert Details' }]);
 });
 
-test('NEMA: 46 polygons are 92 features, each with a centre point', async () => {
+test('the element is on the centre point, which can be selected, and not on the invisible polygon marker', async () => {
+    const [polygon, centre] = await featuresOf(METSERVICE, new Date('2026-04-17T09:00:00Z'));
+    assert.equal('extensions' in polygon.properties, false);
+    const element = (centre.properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap;
+    assert.equal(element._attributes.version, CAP_ELEMENT_VERSION);
+    assert.equal(element._attributes.channel, 'A feed');
+});
+
+test('NEMA: 46 polygons are 92 features, each centre with the same element and the colour of the severity', async () => {
     const features = await featuresOf(NEMA, new Date('2025-07-30T05:00:00Z'));
     assert.equal(features.length, 92);
     const centres = features.filter(f => f.id.endsWith('-center'));
     assert.equal(centres.length, 46);
     assert.deepEqual(features.filter(f => f.geometry.type === 'Polygon').map(f => f.id).slice(0, 2), ['2.49.0.0.554.2.403.403-0', '2.49.0.0.554.2.403.403-1']);
+    const first = JSON.stringify(centres[0].properties.extensions);
+    assert.ok(centres.every(c => JSON.stringify(c.properties.extensions) === first));
     const polygon = features[0];
-    assert.equal(polygon.properties.fill, undefined, 'NEMA gives no colour');
+    assert.equal(polygon.properties.fill, '#FF181E');
     assert.equal(polygon.properties.start, '2025-07-30T04:13:11.000Z', 'with no onset, the alert is effective from its effective time');
     assert.equal(polygon.properties.stale, '2025-07-30T16:13:11.000Z');
 });
 
-test('the markers are made from the English info', async () => {
+test('the markers are made from the English info, and the element holds both languages', async () => {
     const features = await featuresOf(MULTI);
     // The English info has two polygons in two areas. The circle of the second area is not a marker while there are polygons
     assert.equal(features.length, 4);
     assert.ok(features.every(f => f.properties.callsign === 'Flooding expected'));
+    const element = (features[1].properties.extensions as { cap: { info: Array<{ _attributes: { language: string } }> } }).cap;
+    assert.deepEqual(element.info.map(i => i._attributes.language), ['en-NZ', 'mi-NZ']);
     assert.equal(features[0].properties.fill, '#FF0000');
 });
+
 test('an alert with no polygon is a point at the centre of its circle, and has an end', async () => {
     const xml = synthetic({ info: `<info><category>Met</category><event>wind</event><urgency>Expected</urgency><severity>Severe</severity><certainty>Likely</certainty>
 <headline>Wind</headline><description>d</description><area><areaDesc>Near Dunedin</areaDesc><circle>-45.87,170.5 10.0</circle></area></info>` });
@@ -357,14 +461,15 @@ test('an alert with no polygon is a point at the centre of its circle, and has a
     assert.equal(features[0].id, 'synthetic.1');
     assert.deepEqual(features[0].geometry, { type: 'Point', coordinates: [170.5, -45.87] });
     assert.equal(features[0].properties.stale, '2026-12-13T03:40:00.000Z', 'no expiry: a day after it was sent (16:40 NZDT on the 12th), not node-cot\'s 20 seconds');
-    assert.deepEqual(features[0].properties.style, {}, 'no colour is given');
+    assert.ok(features[0].properties.extensions);
+    assert.deepEqual((features[0].properties.style as Record<string, unknown>).fill, '#FF181E');
 });
 
 test('an alert with no area geometry at all is a point in the middle of New Zealand', async () => {
     const features = await featuresOf(synthetic());
     assert.equal(features.length, 1);
     assert.deepEqual(features[0].geometry, { type: 'Point', coordinates: [174.0, -41.0] });
-    assert.deepEqual(features[0].properties.style, {});
+    assert.deepEqual(features[0].properties.style, { stroke: '#FF8918', 'stroke-opacity': 0.5019607843137255, 'stroke-width': 3, 'stroke-style': 'solid', 'fill-opacity': 0.5019607843137255, fill: '#FF8918' });
 });
 
 test('one polygon that is not valid does not take the alert\'s other polygons with it', async () => {
@@ -394,4 +499,5 @@ test('a changed alert is still shown, with the signature said to be wrong', asyn
     assert.equal(features.length, 2);
     assert.match(String(features[1].properties.remarks), /DOES NOT MATCH/);
     assert.equal((features[1].properties.metadata as Record<string, unknown>).signature, 'invalid');
+    assert.equal((features[1].properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap._attributes.signature, 'invalid');
 });

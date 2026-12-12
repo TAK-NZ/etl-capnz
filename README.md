@@ -10,6 +10,30 @@
 | MetService | https://alerts.metservice.com/cap/rss | Severe weather |
 | NEMA, CDEM Groups, Ministry of Health, New Zealand Police, Ministry for Primary Industries, Fire and Emergency New Zealand | https://alerthub.civildefence.govt.nz/rss/pwp or https://alerthub.civildefence.govt.nz/atom/pwp | Emergency Mobile Alert |
 
+## What is shown
+An alert is an invisible polygon marker for each polygon of the alert, a centre point with the icon of its event, and the remarks for ATAK. The colour is the one the publisher gives (`ColourCodeHex`, else `ColourCode`), else the one of the CAP severity on the MetService scale: Minor yellow, Moderate orange, Severe red and Extreme dark red.
+
+Only an alert whose `status` is `Actual` is shown. A message that a later `Update` or `Cancel` names in its `references` is not shown. The task cannot send a deletion, so a marker that an earlier run put on the TAK Server stays until its own expiry.
+
+An alert can have several `info` blocks (English and te reo Māori, or the parts of an event) and several areas. The markers are made from the English `info`, or the first one when there is none.
+
+### The alert in CloudTAK
+The centre point of each alert also carries the alert as a structured `<cap>` detail element: every `info` block with its texts as the publisher wrote them, the times, the urgency, severity and certainty, the colour, the next update and chance of upgrade where the publisher gives them, the area names, what the alert replaces, whether it is high priority under CAP-NZ, and what is known of its signature. The Alert tab of [cloudtak-plugin-capnz](https://github.com/TAK-NZ/cloudtak-plugin-capnz) draws it. It needs the TAK-NZ fork of CloudTAK, which carries the element. ATAK ignores it, and the remarks hold the text as before. The invisible polygon markers do not carry it, and the polygons are not in it: they are the geometry of the markers. The element is described in the README of the plugin.
+
+### Signatures
+MetService signs its alerts. The task checks the signature of every signed alert and says the result in the log, in the remarks and in the tab. **It never decides whether an alert is shown**, because an alert that was changed may still be a warning that someone needs.
+
+| Result | Meaning |
+|---|---|
+| `none` | The alert is not signed |
+| `verified` | The signature matches the alert and was made by a signer listed in `TrustedSigners`, whose certificate is in date |
+| `untrusted` | The signature matches the alert, so it was not changed, but nothing says whose key it is |
+| `expired` | As `verified`, but the certificate is outside its dates |
+| `unverified` | The signature could not be checked: an algorithm that is not accepted, no certificate, or a signature that is not one envelope of the whole alert |
+| `invalid` | The signature does not match the alert: it was changed after it was signed, or the signature is another alert's |
+
+A certificate can be made by anyone, and MetService's is self-signed, renewed every year and has no published way to trust it. So the signer has to be confirmed once by a person: the task logs, for each signed alert that is not trusted yet, `signer of <id>: <subject>; certificate sha256 ...; key sha256 ...`. Check that against what the publisher says, and add the **key** fingerprint to the `TrustedSigners` setting (a name and the fingerprint), so that it stays trusted when the certificate is renewed with the same key. The subject a certificate states proves nothing, since anyone can write any subject.
+
 ## Example Data
 
 ![MetService weather alert](docs/etl-capnz.png)
