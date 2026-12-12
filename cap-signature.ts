@@ -1,47 +1,38 @@
-import { createHash, X509Certificate } from 'node:crypto';
+import { X509Certificate } from 'node:crypto';
 import { DOMParser } from '@xmldom/xmldom';
 import { SignedXml } from 'xml-crypto';
 
 /**
  * Checking the signature of a CAP alert. MetService signs its alerts (XML-DSig, RSA-SHA256, an enveloped signature of the whole
- * alert, with its certificate inside), and a CAP-NZ alert should be signed by its originator.
+ * alert, with its certificate inside), and the CAP-NZ technical standard says an alert should be signed by its originator.
+ *
+ * This says what is true of the alert, and asks nobody to decide whom to trust. A certificate can be made by anyone, and MetService's is
+ * self-signed with no published way to check it, so a match is not a claim about who signed: it says the alert is as it was signed. That
+ * the alert is the publisher's comes from where it was fetched, over HTTPS from the publisher's own feed.
+ *
+ * MetService says its signature is a courtesy that "consumers must not reject" (its answer to an Official Information Act request about
+ * a certificate that had been expired for more than six months), so the result is for the reader and never for deciding whether an alert
+ * is shown.
  */
 
 /**
  * - none: the alert is not signed
- * - verified: the signature matches the alert, and was made with a key or certificate that the task is configured to trust,
- *   which has not expired
- * - untrusted: the signature matches the alert, but nothing says whose key it is. It proves the alert was not changed, not who
- *   made it
- * - expired: as `verified`, but the certificate is outside its dates
- * - unverified: the signature could not be checked (an algorithm that is not accepted, no certificate, a signature that is not
- *   an envelope of the whole alert). Nothing says the alert was changed
- * - invalid: the signature was checked and does not match the alert. The alert was changed after it was signed, or the
- *   signature was made for another alert
+ * - valid: the signature matches the alert, and the certificate was in date when the alert was sent
+ * - expired: the signature matches the alert, but the certificate was outside its dates when the alert was sent
+ * - unverified: the signature could not be checked (an algorithm that is not accepted, no certificate, a signature that is not an envelope
+ *   of the whole alert). Nothing says the alert was changed
+ * - invalid: the signature was checked and does not match the alert. The alert was changed after it was signed, the signature was made for
+ *   another alert, or the publisher made a mistake
  */
-export type SignatureState = 'none' | 'verified' | 'untrusted' | 'expired' | 'unverified' | 'invalid';
+export type SignatureState = 'none' | 'valid' | 'expired' | 'unverified' | 'invalid';
 
 export interface SignatureResult {
     state: SignatureState;
-    /** The name the operator gave the key that is trusted, when it is */
-    signer?: string;
-    /** SHA-256 of the certificate, as hex with no colons, and of its public key */
-    certificateFingerprint?: string;
-    keyFingerprint?: string;
-    /** The subject of the certificate, as the certificate states it. It proves nothing, anyone can write any subject */
-    subject?: string;
-    notAfter?: string;
     reason?: string;
-}
-
-export interface TrustedSigner {
-    name: string;
-    /** SHA-256 of the certificate or of its public key, in hex. Colons and case do not matter */
-    fingerprint: string;
-}
-
-function fingerprintHex(value: string): string {
-    return value.replace(/[^0-9a-f]/gi, '').toLowerCase();
+    /** The subject of the certificate, as it states it. It proves nothing, anyone can write any subject */
+    subject?: string;
+    notBefore?: string;
+    notAfter?: string;
 }
 
 // The algorithms that are accepted. SHA-1 and MD5 are broken, and a signature that uses them proves nothing
@@ -55,15 +46,18 @@ const DIGEST_ALGORITHMS = new Set([
 ]);
 
 /**
- * Check the signature of an alert. It never throws, and it never decides whether the alert is shown: an alert that is
- * changed or signed oddly is still a warning someone may need. It says what is known, and the Alert tab says it.
+ * Check the signature of an alert. It never throws, and it never decides whether the alert is shown: an alert that was changed, or signed
+ * oddly, is still a warning someone may need.
  *
- * Only the usual form is accepted: one signature, a child of `<alert>`, whose single reference is the whole document
- * (`URI=""`, enveloped). A signature that refers to a part of the alert by an id would leave the rest unsigned, and moving the
- * signed part inside another document is the usual way to make a forged alert look signed.
+ * Only the usual form is accepted: one signature, a child of `<alert>`, whose single reference is the whole document (`URI=""`,
+ * enveloped). A signature that refers to a part of the alert by an id would leave the rest unsigned, and moving the signed part inside
+ * another document is the usual way to make a forged alert look signed.
+ *
+ * `at` is when the certificate has to be in date: when the alert was sent, as the certificate had to be in date when the alert was signed,
+ * and an alert that was signed in April does not become less signed in December.
  */
-export function verifySignature(xml: string, opts: { trusted?: TrustedSigner[]; now?: Date } = {}): SignatureResult {
-    const now = opts.now ?? new Date();
+export function verifySignature(xml: string, opts: { at?: Date } = {}): SignatureResult {
+    const at = opts.at ?? new Date();
     try {
         const doc = new DOMParser({ onError: () => { throw new Error('malformed XML'); } }).parseFromString(xml, 'text/xml');
         const root = doc.documentElement;
@@ -77,12 +71,9 @@ export function verifySignature(xml: string, opts: { trusted?: TrustedSigner[]; 
         const certificate = SignedXml.getCertFromKeyInfo(findKeyInfo(signatureNode));
         if (!certificate) return { state: 'unverified', reason: 'the signature has no certificate' };
         const x509 = new X509Certificate(certificate);
-        const keyFingerprint = createHash('sha256').update(x509.publicKey.export({ type: 'spki', format: 'der' })).digest('hex');
-        const certificateFingerprint = fingerprintHex(x509.fingerprint256);
         const known = {
-            certificateFingerprint,
-            keyFingerprint,
             subject: x509.subject.split('\n').join(', '),
+            notBefore: new Date(x509.validFrom).toISOString(),
             notAfter: new Date(x509.validTo).toISOString()
         };
 
@@ -107,12 +98,9 @@ export function verifySignature(xml: string, opts: { trusted?: TrustedSigner[]; 
         }
         if (!matches) return { state: 'invalid', reason: 'the signature does not match the alert', ...known };
 
-        const wanted = new Set([certificateFingerprint, keyFingerprint]);
-        const trusted = (opts.trusted ?? []).find(t => wanted.has(fingerprintHex(t.fingerprint)));
-        if (!trusted) return { state: 'untrusted', reason: 'the signer is not one the task trusts', ...known };
-        const inDates = now >= new Date(x509.validFrom) && now <= new Date(x509.validTo);
-        if (!inDates) return { state: 'expired', signer: trusted.name, reason: 'the certificate is outside its dates', ...known };
-        return { state: 'verified', signer: trusted.name, ...known };
+        if (at > new Date(x509.validTo)) return { state: 'expired', reason: 'the certificate had expired', ...known };
+        if (at < new Date(x509.validFrom)) return { state: 'expired', reason: 'the certificate was not yet valid', ...known };
+        return { state: 'valid', ...known };
     } catch (error) {
         return { state: 'unverified', reason: error instanceof Error ? error.message : 'the signature could not be read' };
     }
@@ -130,11 +118,16 @@ function findKeyInfo(signatureNode: unknown): globalThis.Node | null {
 /** What a reader is told of the signature, in a line */
 export function describeSignature(signature: SignatureResult): string {
     switch (signature.state) {
-        case 'verified': return `Verified${signature.signer ? `, signed by ${signature.signer}` : ''}`;
-        case 'untrusted': return 'Signature matches the alert, but the signer is not confirmed';
-        case 'expired': return `Signature matches the alert, but the certificate of ${signature.signer ?? 'the signer'} has expired`;
+        case 'valid': return 'Signature matches the alert';
+        case 'expired': return `Signature matches the alert, but the certificate was out of date when it was sent${signature.notAfter ? ` (valid until ${signature.notAfter.slice(0, 10)})` : ''}`;
         case 'unverified': return 'Signature could not be checked';
-        case 'invalid': return 'SIGNATURE DOES NOT MATCH: the alert may have been changed after it was issued';
+        case 'invalid': return 'SIGNATURE DOES NOT MATCH: the alert may have been changed after it was issued, or the publisher made a mistake';
         default: return 'Not signed';
     }
+}
+
+/** How long a signing certificate has to run, in whole days, from `now`. Negative when it has expired. Undefined when it is not known */
+export function certificateDaysLeft(signature: SignatureResult, now: Date): number | undefined {
+    if (!signature.notAfter) return undefined;
+    return Math.floor((new Date(signature.notAfter).getTime() - now.getTime()) / 86400000);
 }

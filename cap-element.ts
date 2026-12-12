@@ -76,11 +76,7 @@ export function buildCapElement(alert: CapAlert, ctx: { infos: CapInfo[]; feed?:
         signature: alert.signature.state
     };
     if (alert.scope) attributes.scope = alert.scope;
-    if (alert.signature.signer) attributes.signer = alert.signature.signer;
-    if (alert.signature.subject) attributes.signerSubject = alert.signature.subject;
-    if (alert.signature.certificateFingerprint) attributes.certificateFingerprint = alert.signature.certificateFingerprint;
-    if (alert.signature.keyFingerprint) attributes.keyFingerprint = alert.signature.keyFingerprint;
-    if (alert.signature.reason) attributes.signatureReason = alert.signature.reason;
+    if (alert.signature.notAfter) attributes.certificateExpires = alert.signature.notAfter;
     if (ctx.feed?.title) attributes.channel = ctx.feed.title;
     if (ctx.feed?.rights) attributes.rights = ctx.feed.rights;
     const element: CapElement = { _attributes: attributes, info: [] };

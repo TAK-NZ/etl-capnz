@@ -9,21 +9,26 @@ process.env.ETL_LAYER = process.env.ETL_LAYER || '1';
 process.env.ETL_TOKEN = process.env.ETL_TOKEN || 'etl.test-token';
 
 const { activeInfos, colourOf, inForce, isHighPriority, parseCapAlert, parseReferences, primaryInfos, skipReason } = await import('../cap.js');
-const { describeSignature, verifySignature } = await import('../cap-signature.js');
+const { certificateDaysLeft, describeSignature, verifySignature } = await import('../cap-signature.js');
 const { CAP_ELEMENT_VERSION, buildCapElement, parseFeedMeta } = await import('../cap-element.js');
 const { default: Task } = await import('../task.js');
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
-// Real alerts: the MetService example of its CAP Feed User Guide v1.2 (Appendix B) and the NEMA Emergency Mobile Alert of
-// 30 July 2025 that NEMA released under the Official Information Act (OIA-2025/26-0064)
-const METSERVICE = fixture('cap-metservice-orange.xml');
+// Real alerts: two that MetService still serves from its feed (a Heavy Rain Warning - Orange and a Heavy Rain Watch, issued on 17 April 2026
+// and the examples of its CAP Feed User Guide v1.2, with their signatures as MetService made them), and the NEMA Emergency Mobile Alert
+// of 30 July 2025 that NEMA released under the Official Information Act (OIA-2025/26-0064)
+const METSERVICE_SIGNED = fixture('cap-metservice-orange.xml');
+const WATCH = fixture('cap-metservice-watch.xml');
 const NEMA = fixture('cap-nema-tsunami.xml');
-// The MetService alert signed with a key that was made for the test and thrown away, in the way MetService signs
-const SIGNED = fixture('cap-metservice-orange-signed.xml');
-const TEST_CERT_SHA256 = '65:FD:7D:BF:9F:00:7D:C5:EB:62:C9:8C:2A:5E:06:FA:3A:BA:50:BD:A5:C8:7D:5E:BD:A9:2F:F3:0A:03:CE:10';
+const SIGNATURE = /<Signature[\s\S]*<\/Signature>/;
+// The same alert without its signature, for what is not about the signature
+const METSERVICE = METSERVICE_SIGNED.replace(SIGNATURE, '');
+// MetService's certificate ran from 20 Oct 2025 to 20 Oct 2026. The alerts were sent on 17 April 2026
+const SENT = new Date('2026-04-17T08:40:15Z');
+const AFTER_EXPIRY = new Date('2026-12-12T08:00:00Z');
 
-// 2026-12-12 09:00 NZDT, inside the validity of the test certificate (12 Dec 2026 to 12 Dec 2027) and a day into it
+// 2026-12-13 21:00 NZDT, the time of the tests of what is shown
 const NOW = new Date('2026-12-13T08:00:00Z');
 
 // A synthetic alert, since there is no real one to show the cases that the real ones do not have. `info` blocks and `extra` are XML
@@ -64,8 +69,8 @@ const MULTI = synthetic({
 </info>`
 });
 
-const alertOf = (xml: string, trusted?: Array<{ name: string; fingerprint: string }>) => {
-    const alert = parseCapAlert(xml, { trusted, now: NOW });
+const alertOf = (xml: string) => {
+    const alert = parseCapAlert(xml, { now: NOW });
     assert.ok(alert, 'is an alert');
     return alert;
 };
@@ -93,7 +98,7 @@ test('MetService: the alert is read with its parameters, reference, area and pol
     assert.equal(info.areas[0].areaDesc, 'Taranaki north of about Eltham, also the King Country');
     assert.equal(info.areas[0].polygons.length, 1);
     assert.equal(info.areas[0].polygons[0].split(' ').length, 248);
-    assert.equal(alert.signature.state, 'none');
+    assert.equal(alert.signature.state, 'none', 'with its signature taken out');
 });
 
 test('NEMA: an Emergency Mobile Alert has no onset, no instruction and one area of 46 polygons', () => {
@@ -289,42 +294,44 @@ test('a text longer than any alert has is shortened, and shorter text is not tou
 
 test('an alert that is not signed says so', () => {
     assert.equal(verifySignature(METSERVICE).state, 'none');
+    assert.equal(verifySignature(NEMA).state, 'none');
     assert.equal(describeSignature({ state: 'none' }), 'Not signed');
 });
 
-test('a signature that matches, from a signer nobody has said to trust, proves the text was not changed and nothing else', () => {
-    const result = verifySignature(SIGNED, { now: NOW });
-    assert.equal(result.state, 'untrusted');
-    assert.equal(result.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
-    assert.match(result.keyFingerprint ?? '', /^[0-9a-f]{64}$/);
-    assert.match(result.subject ?? '', /cap\.signer\.test\.invalid/);
-    assert.equal(result.signer, undefined);
-    assert.match(describeSignature(result), /signer is not confirmed/);
-});
-
-test('a signature from a signer the task trusts is verified, by the fingerprint of the certificate or of the key', () => {
-    const untrusted = verifySignature(SIGNED, { now: NOW });
-    for (const fingerprint of [TEST_CERT_SHA256, untrusted.certificateFingerprint?.toUpperCase() as string, untrusted.keyFingerprint as string]) {
-        const result = verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Test authority', fingerprint }] });
-        assert.equal(result.state, 'verified', fingerprint);
-        assert.equal(result.signer, 'Test authority');
+test('the signature MetService made matches the alert it made it for', () => {
+    for (const xml of [METSERVICE_SIGNED, WATCH]) {
+        const result = verifySignature(xml, { at: SENT });
+        assert.equal(result.state, 'valid');
+        assert.equal(result.reason, undefined);
+        assert.match(result.subject ?? '', /CN=cap\.metservice\.com/);
+        assert.equal(result.notBefore, '2025-10-20T22:45:56.000Z');
+        assert.equal(result.notAfter, '2026-10-20T22:45:56.000Z');
     }
-    assert.equal(describeSignature(verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] })), 'Verified, signed by Test authority');
+    assert.equal(describeSignature(verifySignature(METSERVICE_SIGNED, { at: SENT })), 'Signature matches the alert');
 });
 
-test('a fingerprint that is not the signer\'s trusts nothing', () => {
-    const result = verifySignature(SIGNED, { now: NOW, trusted: [{ name: 'Someone else', fingerprint: 'AA:BB:CC' }, { name: 'Empty', fingerprint: '' }] });
-    assert.equal(result.state, 'untrusted');
+test('an alert is read with the certificate checked as of when it was sent, not when it is read', () => {
+    assert.equal(alertOf(METSERVICE_SIGNED).signature.state, 'valid', 'read in December, signed in April');
+    assert.equal(parseCapAlert(METSERVICE_SIGNED, { now: AFTER_EXPIRY })?.signature.state, 'valid');
 });
 
-test('a trusted certificate that is outside its dates is expired', () => {
-    const trusted = [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }];
-    for (const now of [new Date('2028-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z')]) {
-        const result = verifySignature(SIGNED, { now, trusted });
-        assert.equal(result.state, 'expired', now.toISOString());
-        assert.equal(result.signer, 'Test authority');
-    }
-    assert.match(describeSignature({ state: 'expired', signer: 'Test authority' }), /certificate of Test authority has expired/);
+test('a signature that matches, with a certificate that was out of date when the alert was sent, is expired', () => {
+    const late = verifySignature(METSERVICE_SIGNED, { at: AFTER_EXPIRY });
+    assert.equal(late.state, 'expired');
+    assert.equal(late.reason, 'the certificate had expired');
+    assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2020-01-01T00:00:00Z') }).state, 'expired');
+    assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2020-01-01T00:00:00Z') }).reason, 'the certificate was not yet valid');
+    assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2026-10-20T22:45:56Z') }).state, 'valid', 'on its last second');
+    assert.equal(verifySignature(METSERVICE_SIGNED, { at: new Date('2026-10-20T22:45:57Z') }).state, 'expired');
+    assert.equal(describeSignature(late), 'Signature matches the alert, but the certificate was out of date when it was sent (valid until 2026-10-20)');
+});
+
+test('how long the certificate has to run is told in days, and is negative once it has expired', () => {
+    const result = verifySignature(METSERVICE_SIGNED, { at: SENT });
+    assert.equal(certificateDaysLeft(result, new Date('2026-10-01T22:45:56Z')), 19);
+    assert.equal(certificateDaysLeft(result, new Date('2026-10-20T22:45:56Z')), 0);
+    assert.equal(certificateDaysLeft(result, new Date('2026-10-22T22:45:56Z')), -2);
+    assert.equal(certificateDaysLeft({ state: 'none' }, SENT), undefined);
 });
 
 test('an alert that was changed after it was signed does not match its signature', () => {
@@ -339,67 +346,66 @@ test('an alert that was changed after it was signed does not match its signature
         ['the digest', xml => xml.replace(/(<DigestValue>)(.)/, (_m, a, b) => `${a}${b === 'A' ? 'B' : 'A'}`)]
     ];
     for (const [what, change] of changes) {
-        const changed = change(SIGNED);
-        assert.notEqual(changed, SIGNED, `the test changes ${what}`);
-        const result = verifySignature(changed, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] });
-        assert.equal(result.state, 'invalid', what);
-        assert.equal(result.signer, undefined, `${what}: a trusted signer does not make a changed alert verified`);
+        const changed = change(METSERVICE_SIGNED);
+        assert.notEqual(changed, METSERVICE_SIGNED, `the test changes ${what}`);
+        assert.equal(verifySignature(changed, { at: SENT }).state, 'invalid', what);
     }
     assert.match(describeSignature({ state: 'invalid' }), /DOES NOT MATCH/);
 });
 
 test('a signature copied onto another alert does not match it', () => {
-    const signature = SIGNED.match(/<Signature[\s\S]*<\/Signature>/)?.[0] as string;
-    const forged = NEMA.replace('</alert>', `${signature}</alert>`);
-    assert.equal(verifySignature(forged, { now: NOW }).state, 'invalid');
+    const signature = METSERVICE_SIGNED.match(SIGNATURE)?.[0] as string;
+    assert.equal(verifySignature(NEMA.replace('</alert>', `${signature}</alert>`), { at: SENT }).state, 'invalid');
+    assert.equal(verifySignature(WATCH.replace(SIGNATURE, signature), { at: SENT }).state, 'invalid', 'the signature of another MetService alert');
+    assert.equal(verifySignature(WATCH, { at: SENT }).state, 'valid', 'its own signature');
 });
 
 test('a signed alert moved inside another document is not accepted', () => {
-    const wrapped = `<?xml version="1.0"?><envelope>${SIGNED.replace(/^<\?xml[^>]*\?>\s*/, '')}</envelope>`;
-    const result = verifySignature(wrapped, { now: NOW, trusted: [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }] });
-    assert.notEqual(result.state, 'verified');
-    assert.notEqual(result.state, 'untrusted');
+    const wrapped = `<?xml version="1.0"?><envelope>${METSERVICE_SIGNED.replace(/^<\?xml[^>]*\?>\s*/, '')}</envelope>`;
+    const result = verifySignature(wrapped, { at: SENT });
+    assert.notEqual(result.state, 'valid');
+    assert.notEqual(result.state, 'expired');
 });
 
 test('a second signature, or one that is not a child of the alert, is not accepted', () => {
-    const signature = SIGNED.match(/<Signature[\s\S]*<\/Signature>/)?.[0] as string;
-    assert.equal(verifySignature(SIGNED.replace('</alert>', `${signature}</alert>`), { now: NOW }).state, 'unverified');
-    const nested = METSERVICE.replace('</info>', `${signature}</info>`);
-    assert.equal(verifySignature(nested, { now: NOW }).state, 'unverified');
+    const signature = METSERVICE_SIGNED.match(SIGNATURE)?.[0] as string;
+    assert.equal(verifySignature(METSERVICE_SIGNED.replace('</alert>', `${signature}</alert>`), { at: SENT }).state, 'unverified');
+    assert.equal(verifySignature(METSERVICE.replace('</info>', `${signature}</info>`), { at: SENT }).state, 'unverified');
 });
 
 test('a signature with a weak algorithm, or one that covers a part of the alert, is not checked', () => {
-    const sha1 = SIGNED.replace('xmldsig-more#rsa-sha256', 'xmldsig#rsa-sha1');
-    assert.equal(verifySignature(sha1, { now: NOW }).state, 'unverified');
-    assert.match(verifySignature(sha1, { now: NOW }).reason ?? '', /algorithm/);
-    const weakDigest = SIGNED.replace('xmlenc#sha256', 'xmldsig#sha1');
-    assert.equal(verifySignature(weakDigest, { now: NOW }).state, 'unverified');
-    const part = SIGNED.replace('<Reference URI="">', '<Reference URI="#info">');
-    assert.equal(verifySignature(part, { now: NOW }).state, 'unverified');
+    const sha1 = METSERVICE_SIGNED.replace('xmldsig-more#rsa-sha256', 'xmldsig#rsa-sha1');
+    assert.equal(verifySignature(sha1, { at: SENT }).state, 'unverified');
+    assert.match(verifySignature(sha1, { at: SENT }).reason ?? '', /algorithm/);
+    const weakDigest = METSERVICE_SIGNED.replace('xmlenc#sha256', 'xmldsig#sha1');
+    assert.equal(verifySignature(weakDigest, { at: SENT }).state, 'unverified');
+    const part = METSERVICE_SIGNED.replace('<Reference URI="">', '<Reference URI="#info">');
+    assert.equal(verifySignature(part, { at: SENT }).state, 'unverified');
 });
 
 test('a signature that cannot be read is unverified, and nothing throws', () => {
-    assert.equal(verifySignature(SIGNED.replace(/<X509Certificate>[\s\S]*<\/X509Certificate>/, ''), { now: NOW }).state, 'unverified');
-    assert.equal(verifySignature(SIGNED.replace(/(<X509Certificate>)[\s\S]*(<\/X509Certificate>)/, '$1not a certificate$2'), { now: NOW }).state, 'unverified');
-    assert.equal(verifySignature('<alert><broken></alert>', { now: NOW }).state, 'unverified');
-    assert.equal(verifySignature('', { now: NOW }).state, 'unverified');
+    assert.equal(verifySignature(METSERVICE_SIGNED.replace(/<X509Certificate>[\s\S]*<\/X509Certificate>/, ''), { at: SENT }).state, 'unverified');
+    assert.equal(verifySignature(METSERVICE_SIGNED.replace(/(<X509Certificate>)[\s\S]*(<\/X509Certificate>)/, '$1not a certificate$2'), { at: SENT }).state, 'unverified');
+    assert.equal(verifySignature('<alert><broken></alert>', { at: SENT }).state, 'unverified');
+    assert.equal(verifySignature('', { at: SENT }).state, 'unverified');
 });
 
 test('the signature state is on the alert and in the element', () => {
-    const alert = alertOf(SIGNED, [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }]);
-    assert.equal(alert.signature.state, 'verified');
+    const alert = alertOf(METSERVICE_SIGNED);
+    assert.equal(alert.signature.state, 'valid');
     const element = buildCapElement(alert, { infos: alert.infos });
-    assert.equal(element._attributes.signature, 'verified');
-    assert.equal(element._attributes.signer, 'Test authority');
-    assert.equal(element._attributes.certificateFingerprint, TEST_CERT_SHA256.replace(/:/g, '').toLowerCase());
-    assert.match(String(element._attributes.signerSubject), /TEST ONLY/);
+    assert.equal(element._attributes.signature, 'valid');
+    assert.equal(element._attributes.certificateExpires, '2026-10-20T22:45:56.000Z');
+    assert.equal('signer' in element._attributes, false);
+    assert.equal('certificateFingerprint' in element._attributes, false, 'nothing is trusted by fingerprint, so none is sent');
+    assert.equal(buildCapElement(alertOf(METSERVICE), { infos: alertOf(METSERVICE).infos })._attributes.certificateExpires, undefined);
 });
 
 // Features ---------------------------------------------------------------------------------------------------------------------
 
-const featuresOf = async (xml: string, now = NOW, trusted?: Array<{ name: string; fingerprint: string }>) => {
+const featuresOf = async (xml: string, now = NOW) => {
     const task = await Task.init();
-    const alert = alertOf(xml, trusted);
+    const alert = alertOf(xml);
     return task.alertFeatures(alert, { infos: activeInfos(alert, now).length ? activeInfos(alert, now) : alert.infos, now, feed: { title: 'A feed' } });
 };
 
@@ -482,22 +488,32 @@ test('one polygon that is not valid does not take the alert\'s other polygons wi
 });
 
 test('the remarks say what is known of the signature, and no longer a certificate the task did not read', async () => {
-    const features = await featuresOf(SIGNED, NOW, [{ name: 'Test authority', fingerprint: TEST_CERT_SHA256 }]);
+    const features = await featuresOf(METSERVICE_SIGNED, new Date('2026-04-17T09:00:00Z'));
     const remarks = String(features[1].properties.remarks);
-    assert.match(remarks, /Signature: Verified, signed by Test authority/);
+    assert.match(remarks, /Signature: Signature matches the alert/);
     assert.ok(!remarks.includes('Fingerprint:'));
     assert.ok(!remarks.includes('2025-10-23'), 'no certificate date that was made up');
-    const unsigned = String((await featuresOf(METSERVICE, NOW))[1].properties.remarks);
+    const unsigned = String((await featuresOf(METSERVICE, new Date('2026-04-17T09:00:00Z')))[1].properties.remarks);
     assert.ok(!unsigned.includes('Signature'));
     assert.match(unsigned, /^Description: Expect 80 to 110 mm of rain/);
     assert.match(unsigned, /Instruction: Action: Clear your drains/);
 });
 
 test('a changed alert is still shown, with the signature said to be wrong', async () => {
-    const changed = SIGNED.replace('80 to 110 mm', '8 to 11 mm');
-    const features = await featuresOf(changed, NOW);
+    const changed = METSERVICE_SIGNED.replace('80 to 110 mm', '8 to 11 mm');
+    const features = await featuresOf(changed, new Date('2026-04-17T09:00:00Z'));
     assert.equal(features.length, 2);
     assert.match(String(features[1].properties.remarks), /DOES NOT MATCH/);
     assert.equal((features[1].properties.metadata as Record<string, unknown>).signature, 'invalid');
     assert.equal((features[1].properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap._attributes.signature, 'invalid');
+});
+
+test('MetService\'s yellow Heavy Rain Watch, as it serves it, is a Minor alert in yellow with its signature', async () => {
+    const alert = alertOf(WATCH);
+    assert.equal(alert.signature.state, 'valid');
+    assert.equal(alert.infos[0].headline, 'Heavy Rain Watch');
+    assert.deepEqual([alert.infos[0].urgency, alert.infos[0].severity, alert.infos[0].certainty], ['Future', 'Minor', 'Possible']);
+    assert.deepEqual(colourOf(alert.infos[0]), { hex: '#FFEB18', name: 'Yellow' });
+    const features = await featuresOf(WATCH, new Date('2026-04-17T09:00:00Z'));
+    assert.equal(features[0].properties.fill, '#FFEB18');
 });

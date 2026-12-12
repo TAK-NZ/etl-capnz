@@ -3,7 +3,7 @@ import { Type, TSchema } from '@sinclair/typebox';
 import ETL, { Event, SchemaType, handler as internal, local, DataFlowType, InvocationType } from '@tak-ps/etl';
 import { activeInfos, colourOf, inForce, parseCapAlert, primaryInfos, skipReason } from './cap.js';
 import type { CapAlert, CapArea, CapInfo } from './cap.js';
-import { describeSignature } from './cap-signature.js';
+import { certificateDaysLeft, describeSignature } from './cap-signature.js';
 import { buildCapElement, parseFeedMeta } from './cap-element.js';
 
 // NZ timezone formatters. `timeZone: 'Pacific/Auckland'` handles the NZST/NZDT
@@ -112,15 +112,7 @@ const Environment = Type.Object({
     Retries: Type.Number({
         default: 2,
         description: 'Number of retry attempts on failure'
-    }),
-    TrustedSigners: Type.Optional(Type.Array(Type.Object({
-        name: Type.String({ description: 'Who the key belongs to, as the Alert tab says it, e.g. MetService' }),
-        fingerprint: Type.String({
-            description: 'SHA-256 of the signer\'s certificate or of its public key, in hex. The task logs both for a signed alert it does not trust yet'
-        })
-    }), {
-        description: 'Signers whose signature makes an alert "verified". A signature is checked against the alert either way, but only these say who made it'
-    }))
+    })
 });
 
 type SupportedGeometry = { type: 'Point'; coordinates: number[] } | { type: 'LineString'; coordinates: number[][] } | { type: 'Polygon'; coordinates: number[][][] };
@@ -519,18 +511,29 @@ export default class Task extends ETL {
         }
     }
 
-    /** Say what is known of the signature in the log, and for a signature that is not trusted yet, which fingerprint to trust */
-    private logSignature(alert: CapAlert): void {
+    /**
+     * Say in the log what is known of the signature, for whoever runs the task. An alert that was changed is a warning. A signing certificate
+     * that has expired, or will within a month, is worth a note to the publisher, who has let one lapse before: say it once for each
+     * certificate in a run, not for each alert
+     */
+    private logSignature(alert: CapAlert, seen: Set<string>): void {
         const { signature } = alert;
         if (signature.state === 'none') return;
-        const detail = `${describeSignature(signature)}${signature.reason ? ` (${signature.reason})` : ''}`;
-        if (signature.state === 'invalid') {
-            console.warn(`not ok - alert ${alert.identifier}: ${detail}`);
-        } else {
-            console.log(`ok - alert ${alert.identifier}: ${detail}`);
+        if (signature.state === 'invalid' || signature.state === 'unverified') {
+            console.warn(`not ok - alert ${alert.identifier}: ${describeSignature(signature)} (${signature.reason})`);
+            return;
         }
-        if (signature.state === 'untrusted' || signature.state === 'expired') {
-            console.log(`ok - signer of ${alert.identifier}: ${signature.subject}; certificate sha256 ${signature.certificateFingerprint}; key sha256 ${signature.keyFingerprint}`);
+        const key = `${signature.subject}|${signature.notAfter}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const days = certificateDaysLeft(signature, new Date());
+        const when = signature.notAfter?.slice(0, 10);
+        if (days !== undefined && days < 0) {
+            console.warn(`not ok - the signing certificate of ${alert.sender} (${signature.subject}) expired on ${when}, ${-days} days ago, and alerts are still signed with it, or were when ${alert.identifier} was sent`);
+        } else if (days !== undefined && days <= 30) {
+            console.warn(`not ok - the signing certificate of ${alert.sender} (${signature.subject}) expires on ${when}, in ${days} days`);
+        } else {
+            console.log(`ok - signature of ${alert.identifier} matches (${signature.subject}, valid until ${when})`);
         }
     }
     /** The remarks of an alert for a person in ATAK, who sees no tab: the text of the alert and when */
@@ -698,15 +701,16 @@ export default class Task extends ETL {
         const now = new Date();
         // Read every alert first: a message that an update or a cancel names is replaced, and only the whole list says which
         const alerts: CapAlert[] = [];
+        const signatures = new Set<string>();
         for (const alertUrl of alertUrls) {
             try {
                 const capRes = await this.fetchWithRetry(new URL(alertUrl), headers, env.Timeout, env.Retries);
-                const alert = parseCapAlert(await capRes.text(), { trusted: env.TrustedSigners, now });
+                const alert = parseCapAlert(await capRes.text(), { now });
                 if (!alert) {
                     console.log(`Skipping ${alertUrl}: not a CAP alert`);
                     continue;
                 }
-                this.logSignature(alert);
+                this.logSignature(alert, signatures);
                 alerts.push(alert);
             } catch (error) {
                 console.error(`Error reading CAP alert ${alertUrl}:`, error);
