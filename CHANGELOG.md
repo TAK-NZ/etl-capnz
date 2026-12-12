@@ -9,6 +9,16 @@
 - :tada: when adding new features
 
 ## Version History
+### v1.5.0
+- :bug: Read every `<info>`, `<area>`, `<polygon>`, `<circle>`, `<parameter>`, `<eventCode>` and `<category>` of an alert. The task read one `<info>` and one `<area>` as an object, but the XML parser returns a list when a block is repeated, so an alert with an English and a Māori `<info>` (the CAP-NZ technical standard recommends it), or with several areas, lost its category, its text, its times and its area. The markers are made from the English `<info>`, or the first when there is none, and every polygon of every area of it is a marker
+- :bug: Only an alert whose `<status>` is `Actual` is shown. A `Test`, `Exercise` or `Draft` is not a warning, and MetService's CAP Feed User Guide says to ignore them
+- :bug: An `Update` or a `Cancel` ends the message that its `<references>` name: that message is not shown when both are in the feed, and a `Cancel` is not shown itself. The task cannot send a deletion, so a marker that an earlier run put on the TAK Server stays until its own expiry
+- :bug: An alert that has no polygon and no `expires` now expires 24 hours after it was sent. The point that stands for it had no `stale`, so node-cot's default of 20 seconds applied
+- :bug: A polygon that is not valid no longer takes the alert's other polygons with it. The first one that failed stopped the alert, and left the markers of the polygons before it
+- :bug: An alert with several `<info>` blocks expires per block. A block with an `expires` in the past is not shown, and one without an `expires` is
+- :rocket: The three copies of the code that made a marker (polygon, circle, point) are one. The features are as they were
+- :rocket: The remarks no longer have the "Digital Signature" lines. They came from reading the certificate by patterns and, when that failed, from values written into the task (the name MetService, valid until 2025-10-23), and nothing was checked
+- :white_check_mark: Add tests for these, with the MetService alert of its CAP Feed User Guide v1.2 and the Emergency Mobile Alert that NEMA released under the Official Information Act (OIA-2025/26-0064) as fixtures (`test/cap.test.ts`, `test/fixtures`)
 
 ### v1.4.3
 - :bug: Submit features with the `default` Output schema, so CloudTAK styles them with the layer's Field Mappings instead of the legacy Styles. Without a `schema`, `@tak-ps/etl` posts to the legacy `/layer/<id>/cot` endpoint, which only applies the layer's Styles and ignores its Mappings. The task publishes a single unnamed Output schema, which `@tak-ps/etl` exposes as `default`
