@@ -1,8 +1,10 @@
 
 import { Type, TSchema } from '@sinclair/typebox';
 import ETL, { Event, SchemaType, handler as internal, local, DataFlowType, InvocationType } from '@tak-ps/etl';
-import { XMLParser } from 'fast-xml-parser';
-import { createHash } from 'crypto';
+import { activeInfos, colourOf, inForce, parseCapAlert, primaryInfos, skipReason } from './cap.js';
+import type { CapAlert, CapArea, CapInfo } from './cap.js';
+import { certificateDaysLeft, describeSignature } from './cap-signature.js';
+import { buildCapElement, parseFeedMeta } from './cap-element.js';
 
 // NZ timezone formatters. `timeZone: 'Pacific/Auckland'` handles the NZST/NZDT
 // daylight saving transition automatically - do not hardcode a +12/+13 offset.
@@ -114,42 +116,12 @@ const Environment = Type.Object({
 });
 
 type SupportedGeometry = { type: 'Point'; coordinates: number[] } | { type: 'LineString'; coordinates: number[][] } | { type: 'Polygon'; coordinates: number[][][] };
-
-interface CAPAlert {
-    identifier: string;
-    sender: string;
-    sent: string;
-    status: string;
-    msgType: string;
-    scope: string;
-    info: {
-        category: string;
-        event: string;
-        urgency: string;
-        severity: string;
-        certainty: string;
-        senderName: string;
-        headline: string;
-        description: string;
-        instruction?: string;
-        responseType?: string;
-        onset?: string;
-        expires?: string;
-        web?: string;
-        area: {
-            areaDesc: string;
-            polygon?: string | string[];
-            circle?: string;
-        };
-        colorCode?: string;
-    };
-    signature?: {
-        issuer?: string;
-        subject?: string;
-        validUntil?: string;
-        fingerprint?: string;
-    };
-}
+export type AlertFeature = {
+    id: string;
+    type: 'Feature';
+    properties: Record<string, unknown> & { metadata?: Record<string, unknown> };
+    geometry: SupportedGeometry;
+};
 
 // The task publishes a single unnamed Output schema, which @tak-ps/etl exposes under this id.
 // A submission that names it is styled by the layer's CloudTAK Field Mappings for it; one that
@@ -266,12 +238,6 @@ export default class Task extends ETL {
         'stormFrcWind': 'NaturalHazards/NH.04.StrongWind.png',
         'strongWind': 'NaturalHazards/NH.04.StrongWind.png',
         'waterspout': 'NaturalHazards/NH.16.Tornado.png'
-    };
-
-    private static readonly CERT_DEFAULTS = {
-        ISSUER: 'cap.metservice.com',
-        SUBJECT: 'METEOROLOGICAL SERVICE OF NEW ZEALAND LIMITED',
-        VALID_UNTIL: '2025-10-23'
     };
 
     private getCategoryDescription(categoryCode: string): string {
@@ -502,152 +468,6 @@ export default class Task extends ETL {
         throw new Error('fetchWithRetry: all retry attempts exhausted');
     }
 
-    private async parseXML(xmlText: string): Promise<CAPAlert | null> {
-        try {
-            const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '@' });
-            const parsed = parser.parse(xmlText);
-            
-            const alert = parsed.alert;
-            if (!alert) {
-                console.log('No alert element found in XML');
-                return null;
-            }
-            
-            const identifier = alert.identifier || '';
-            const sender = alert.sender || '';
-            const sent = alert.sent || '';
-            const status = alert.status || '';
-            const msgType = alert.msgType || '';
-            const scope = alert.scope || '';
-            
-            const info = alert.info;
-            if (!info) {
-                return null;
-            }
-            
-            if (!identifier || !sender || !sent) {
-                return null;
-            }
-            
-            const category = info.category || '';
-            const event = info.event || '';
-            const urgency = info.urgency || '';
-            const severity = info.severity || '';
-            const certainty = info.certainty || '';
-            const senderName = info.senderName || '';
-            const headline = info.headline || '';
-            const description = info.description || '';
-            const instruction = info.instruction || '';
-            const responseType = info.responseType || '';
-            const onset = info.onset || '';
-            const expires = info.expires || '';
-            const web = info.web || '';
-            
-            const area = info.area || {};
-            const areaDesc = area.areaDesc || '';
-            const polygon = area.polygon || '';
-            const circle = area.circle || '';
-            
-            // Extract ColourCodeHex parameter
-            let colorCode = null;
-            if (info.parameter) {
-                const params = Array.isArray(info.parameter) ? info.parameter : [info.parameter];
-                // Prioritize ColourCodeHex over ColourCode
-                const hexParam = params.find((p: { valueName: string; value: string }) => p.valueName === 'ColourCodeHex');
-                if (hexParam) {
-                    colorCode = hexParam.value;
-                } else {
-                    const colorParam = params.find((p: { valueName: string; value: string }) => p.valueName === 'ColourCode');
-                    if (colorParam) {
-                        const colorMap: Record<string, string> = {
-                            'Red': '#FF0000',
-                            'Orange': '#FF8918',
-                            'Yellow': '#FFFF00',
-                            'Green': '#00FF00',
-                            'Blue': '#0000FF'
-                        };
-                        colorCode = colorMap[colorParam.value] || null;
-                    }
-                }
-            }
-            
-            // Extract certificate metadata from signature
-            let signature = undefined;
-            const certSection = parsed.alert?.Signature?.KeyInfo?.X509Data?.X509Certificate;
-            if (certSection) {
-                try {
-                    // Clean up the certificate data by removing HTML entities and whitespace
-                    const cleanCert = certSection.replace(/&#13;/g, '').replace(/\s/g, '');
-                    const certData = atob(cleanCert);
-                    
-                    // Generate SHA-256 fingerprint (more secure than SHA-1)
-                    const sha256Hash = createHash('sha256');
-                    sha256Hash.update(cleanCert, 'base64');
-                    const fingerprintHex = sha256Hash.digest('hex').toUpperCase();
-                    const fingerprint = fingerprintHex.match(/.{2}/g)?.join(':') || fingerprintHex;
-                    
-                    // Extract certificate info using more flexible patterns
-                    const cnMatch = certData.match(/CN=([^,]+)/);
-                    const oMatch = certData.match(/O=([^,]+)/);
-                    // Look for validity period in ASN.1 format - get the second date (expiration)
-                    const dateMatches = certData.match(/(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z/g);
-                    const validMatch = dateMatches && dateMatches.length >= 2 ? 
-                        dateMatches[1].match(/(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z/) : null;
-                    
-                    signature = {
-                        issuer: cnMatch ? cnMatch[1].trim() : 'MetService',
-                        subject: oMatch ? oMatch[1].trim() : Task.CERT_DEFAULTS.SUBJECT,
-                        validUntil: validMatch ? `20${validMatch[1]}-${validMatch[2]}-${validMatch[3]}` : Task.CERT_DEFAULTS.VALID_UNTIL,
-                        fingerprint: fingerprint || 'Unknown'
-                    };
-                } catch (error) {
-                    console.error('Certificate parsing error:', error instanceof Error ? error.message : 'Unknown error');
-                    // Fallback signature info if parsing fails
-                    signature = {
-                        issuer: Task.CERT_DEFAULTS.ISSUER,
-                        subject: Task.CERT_DEFAULTS.SUBJECT,
-                        validUntil: Task.CERT_DEFAULTS.VALID_UNTIL,
-                        fingerprint: 'Unknown'
-                    };
-                }
-            }
-            
-            return {
-                identifier,
-                sender,
-                sent,
-                status,
-                msgType,
-                scope,
-                info: {
-                    category,
-                    event,
-                    urgency,
-                    severity,
-                    certainty,
-                    senderName,
-                    headline,
-                    description,
-                    instruction,
-                    responseType,
-                    onset,
-                    expires,
-                    web,
-                    area: {
-                        areaDesc,
-                        polygon,
-                        circle
-                    },
-                    colorCode
-                },
-                signature
-            };
-        } catch (error) {
-            console.error('Error parsing CAP XML:', error);
-            return null;
-        }
-    }
-
     private isCapAlertLink(link: string): boolean {
         return link.includes('/cap/') || link.includes('alert');
     }
@@ -691,6 +511,175 @@ export default class Task extends ETL {
         }
     }
 
+    /**
+     * Say in the log what is known of the signature, for whoever runs the task. An alert that was changed is a warning. A signing certificate
+     * that has expired, or will within a month, is worth a note to the publisher, who has let one lapse before: say it once for each
+     * certificate in a run, not for each alert
+     */
+    private logSignature(alert: CapAlert, seen: Set<string>): void {
+        const { signature } = alert;
+        if (signature.state === 'none') return;
+        if (signature.state === 'invalid' || signature.state === 'unverified') {
+            console.warn(`not ok - alert ${alert.identifier}: ${describeSignature(signature)} (${signature.reason})`);
+            return;
+        }
+        const key = `${signature.subject}|${signature.notAfter}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const days = certificateDaysLeft(signature, new Date());
+        const when = signature.notAfter?.slice(0, 10);
+        if (days !== undefined && days < 0) {
+            console.warn(`not ok - the signing certificate of ${alert.sender} (${signature.subject}) expired on ${when}, ${-days} days ago, and alerts are still signed with it, or were when ${alert.identifier} was sent`);
+        } else if (days !== undefined && days <= 30) {
+            console.warn(`not ok - the signing certificate of ${alert.sender} (${signature.subject}) expires on ${when}, in ${days} days`);
+        } else {
+            console.log(`ok - signature of ${alert.identifier} matches (${signature.subject}, valid until ${when})`);
+        }
+    }
+    /** The remarks of an alert for a person in ATAK, who sees no tab: the text of the alert and when */
+    private alertRemarks(alert: CapAlert, info: CapInfo, now: Date): string {
+        const sentUTC = new Date(alert.sent).toISOString();
+        const onsetUTC = info.onset ? new Date(info.onset).toISOString() : undefined;
+        const expiresUTC = info.expires ? new Date(info.expires).toISOString() : undefined;
+        return [
+            'Description: ' + info.description,
+            'Instruction: ' + info.instruction,
+            'Category: ' + this.getCategoryDescription(info.categories[0] ?? ''),
+            'Event: ' + this.getEventDescription(info.event),
+            'Urgency: ' + (info.urgency || 'Unknown'),
+            'Severity: ' + (info.severity || 'Unknown'),
+            'Certainty: ' + (info.certainty || 'Unknown'),
+            'Response: ' + (info.responseTypes.join(', ') || 'Unknown'),
+            'Sent (NZ): ' + formatNZLocalTime(alert.sent, now),
+            ...(onsetUTC ? ['Onset (NZ): ' + formatNZLocalTime(info.onset as string, now)] : []),
+            ...(expiresUTC ? ['Expires (NZ): ' + formatNZLocalTime(info.expires as string, now)] : []),
+            'Sent (UTC): ' + sentUTC,
+            ...(onsetUTC ? ['Onset (UTC): ' + onsetUTC] : []),
+            ...(expiresUTC ? ['Expires (UTC): ' + expiresUTC] : []),
+            ...(alert.signature.state !== 'none' ? ['', 'Signature: ' + describeSignature(alert.signature)] : [])
+        ].filter(r => r.trim()).join('\n');
+    }
+    /**
+     * The features of one alert. Each polygon of the info blocks of the language the markers are made from is an invisible,
+     * expiring polygon marker and a centre point that carries the icon. The `<cap>` element is on the centre point, which is the
+     * one that can be selected, and holds every info block of the alert (so every language), whichever polygon is selected.
+     * An alert without a polygon is a point, at the centre of its first circle, else at the centre of New Zealand.
+     */
+    alertFeatures(alert: CapAlert, ctx: { infos: CapInfo[]; now: Date; feed?: { title?: string; rights?: string } }): AlertFeature[] {
+        const { now } = ctx;
+        const element = buildCapElement(alert, { infos: ctx.infos, feed: ctx.feed });
+        const primary = primaryInfos(ctx.infos);
+        const sentUTC = new Date(alert.sent).toISOString();
+        const sentLocal = formatNZLocalTime(alert.sent, now);
+        const common = (info: CapInfo, area: CapArea | undefined) => {
+            const colour = colourOf(info);
+            const onsetUTC = info.onset ? new Date(info.onset).toISOString() : undefined;
+            const expiresUTC = info.expires ? new Date(info.expires).toISOString() : undefined;
+            return {
+                colour: colour?.hex,
+                properties: {
+                    callsign: info.headline || 'CAP Alert',
+                    type: 'a-f-X-i',
+                    time: sentUTC,
+                    start: new Date(info.onset ?? info.effective ?? alert.sent).toISOString(),
+                    stale: alertStale(info.expires, alert.sent),
+                    metadata: {
+                        sender: alert.sender,
+                        sentUTC,
+                        sentLocal,
+                        status: alert.status,
+                        msgType: alert.msgType,
+                        scope: alert.scope,
+                        category: info.categories[0] ?? '',
+                        event: info.event,
+                        urgency: info.urgency,
+                        severity: info.severity,
+                        certainty: info.certainty,
+                        senderName: info.senderName,
+                        headline: info.headline,
+                        description: info.description,
+                        instruction: info.instruction,
+                        responseType: info.responseTypes[0] ?? '',
+                        ...(onsetUTC ? { onsetUTC, onsetLocal: formatNZLocalTime(info.onset as string, now) } : {}),
+                        ...(expiresUTC ? { expiresUTC, expiresLocal: formatNZLocalTime(info.expires as string, now) } : {}),
+                        web: info.web,
+                        areaDesc: area?.areaDesc ?? '',
+                        signature: alert.signature.state
+                    },
+                    remarks: this.alertRemarks(alert, info, now),
+                    archived: false
+                }
+            };
+        };
+        const link = (uid: string, info: CapInfo) => info.web ? {
+            links: [{ uid, relation: 'r-u', mime: 'text/html', url: info.web, remarks: 'CAP Alert Details' }]
+        } : {};
+        const polygons: Array<{ info: CapInfo; area: CapArea; coordinates: number[][][] }> = [];
+        for (const info of primary) {
+            for (const area of info.areas) {
+                for (const polygon of area.polygons) {
+                    try {
+                        polygons.push({ info, area, coordinates: this.parsePolygonString(polygon) });
+                    } catch (error) {
+                        console.warn(`Invalid polygon data for alert ${alert.identifier}:`, error instanceof Error ? error.message : 'Unknown error');
+                    }
+                }
+            }
+        }
+        const features: AlertFeature[] = [];
+        polygons.forEach(({ info, area, coordinates }, i) => {
+            const id = polygons.length > 1 ? `${alert.identifier}-${i}` : alert.identifier;
+            const { colour, properties } = common(info, area);
+            features.push({
+                id,
+                type: 'Feature',
+                properties: {
+                    ...properties,
+                    ...HIDDEN_MARKER_PROPERTIES,
+                    ...link(id, info),
+                    ...(colour ? { stroke: colour, 'stroke-opacity': 0.5, 'stroke-width': 3, 'stroke-style': 'solid', 'fill-opacity': 0.4, fill: colour } : {})
+                },
+                geometry: { type: 'Polygon', coordinates }
+            });
+            features.push({
+                id: `${id}-center`,
+                type: 'Feature',
+                properties: {
+                    ...properties,
+                    icon: this.getEventIcon(info.event, info.categories[0], info.severity, info.headline),
+                    metadata: { ...properties.metadata, isCenter: true },
+                    extensions: { cap: element },
+                    ...link(`${id}-center`, info)
+                },
+                geometry: { type: 'Point', coordinates: this.calculatePolygonCentroid(coordinates) }
+            });
+        });
+        if (polygons.length > 0) return features;
+        // No polygon: a point at the centre of the first circle, else at the centre of New Zealand
+        const info = primary[0];
+        const area = info.areas.find(a => a.circles.length > 0) ?? info.areas[0];
+        const circle = area?.circles.map(c => this.parseCircleString(c)).find(c => c !== null);
+        const { colour, properties } = common(info, area);
+        return [{
+            id: alert.identifier,
+            type: 'Feature',
+            properties: {
+                ...properties,
+                icon: this.getEventIcon(info.event, info.categories[0], info.severity, info.headline),
+                extensions: { cap: element },
+                ...link(alert.identifier, info),
+                style: colour ? {
+                    stroke: colour,
+                    'stroke-opacity': 0.5019607843137255,
+                    'stroke-width': 3,
+                    'stroke-style': 'solid',
+                    'fill-opacity': 0.5019607843137255,
+                    fill: colour
+                } : {}
+            },
+            geometry: { type: 'Point', coordinates: circle ? circle.center : [174.0, -41.0] }
+        }];
+    }
     async control(): Promise<void> {
         const env = await this.env(Environment);
 
@@ -708,303 +697,51 @@ export default class Task extends ETL {
         const alertUrls = await this.parseFeed(feedText);
         console.log(`Found ${alertUrls.length} CAP alerts in feed`);
 
-        const fc = {
-            type: 'FeatureCollection' as const,
-            features: [] as Array<{
-                id: string;
-                type: 'Feature';
-                properties: Record<string, unknown>;
-                geometry: SupportedGeometry;
-            }>
-        };
-
-        // Fetch and process each CAP alert
+        const feedMeta = parseFeedMeta(feedText);
+        const now = new Date();
+        // Read every alert first: a message that an update or a cancel names is replaced, and only the whole list says which
+        const alerts: CapAlert[] = [];
+        const signatures = new Set<string>();
         for (const alertUrl of alertUrls) {
             try {
                 const capRes = await this.fetchWithRetry(new URL(alertUrl), headers, env.Timeout, env.Retries);
-                const capXml = await capRes.text();
-                
-                const alert = await this.parseXML(capXml);
+                const alert = parseCapAlert(await capRes.text(), { now });
                 if (!alert) {
+                    console.log(`Skipping ${alertUrl}: not a CAP alert`);
                     continue;
                 }
-
-                const now = new Date();
-
-                if (alert.info.expires && new Date(alert.info.expires) < now) {
-                    console.log(`Skipping expired alert ${alert.identifier} (expired: ${alert.info.expires})`);
-                    continue;
-                }
-
-                // CAP timestamps arrive as local NZ time with a numeric offset
-                // (e.g. 2026-08-02T20:35:27+12:00), not UTC. Convert to a real
-                // UTC ISO 8601 string (Z designator) for the `<name>UTC`
-                // fields, and derive the NZ local human-formatted equivalent
-                // from the same Date (relative time computed against `now`,
-                // the time this alert was processed).
-                const sentUTC = new Date(alert.sent).toISOString();
-                const sentLocal = formatNZLocalTime(alert.sent, now);
-                const onsetUTC = alert.info.onset ? new Date(alert.info.onset).toISOString() : undefined;
-                const onsetLocal = alert.info.onset ? formatNZLocalTime(alert.info.onset, now) : undefined;
-                const expiresUTC = alert.info.expires ? new Date(alert.info.expires).toISOString() : undefined;
-                const expiresLocal = alert.info.expires ? formatNZLocalTime(alert.info.expires, now) : undefined;
-
-                // Create feature from CAP alert
-                let geometry: SupportedGeometry | null = null;
-                
-                if (alert.info.area.polygon) {
-                    try {
-                        // Handle both single polygon string and array of polygon strings
-                        const polygons = Array.isArray(alert.info.area.polygon) ? alert.info.area.polygon : [alert.info.area.polygon];
-                        
-                        console.log(`Processing ${polygons.length} polygon(s) for alert ${alert.identifier}`);
-                        
-                        // Process each polygon separately
-                        for (let i = 0; i < polygons.length; i++) {
-                            console.log(`Processing polygon ${i + 1}/${polygons.length}: ${polygons[i].substring(0, 100)}...`);
-                            const coordinates = this.parsePolygonString(polygons[i]);
-                            
-                            if (coordinates[0].length >= 4) {
-                                const polygonGeometry = {
-                                    type: 'Polygon' as const,
-                                    coordinates
-                                };
-                                
-                                const polygonId = polygons.length > 1 ? `${alert.identifier}-${i}` : alert.identifier;
-                                
-                                const polygonFeature = {
-                                    id: polygonId,
-                                    type: 'Feature' as const,
-                                    properties: {
-                                        callsign: alert.info.headline || 'CAP Alert',
-                                        type: 'a-f-X-i',
-                                        ...HIDDEN_MARKER_PROPERTIES,
-                                        time: new Date(alert.sent).toISOString(),
-                                        start: alert.info.onset ? new Date(alert.info.onset).toISOString() : new Date(alert.sent).toISOString(),
-                                        stale: alertStale(alert.info.expires, alert.sent),
-                                        metadata: {
-                                            sender: alert.sender,
-                                            sentUTC,
-                                            sentLocal,
-                                            status: alert.status,
-                                            msgType: alert.msgType,
-                                            scope: alert.scope,
-                                            category: alert.info.category,
-                                            event: alert.info.event,
-                                            urgency: alert.info.urgency,
-                                            severity: alert.info.severity,
-                                            certainty: alert.info.certainty,
-                                            senderName: alert.info.senderName,
-                                            headline: alert.info.headline,
-                                            description: alert.info.description,
-                                            instruction: alert.info.instruction,
-                                            responseType: alert.info.responseType,
-                                            ...(onsetUTC ? { onsetUTC, onsetLocal } : {}),
-                                            ...(expiresUTC ? { expiresUTC, expiresLocal } : {}),
-                                            web: alert.info.web,
-                                            areaDesc: alert.info.area.areaDesc
-                                        },
-                                        remarks: [
-                                            'Description: ' + alert.info.description || '',
-                                            'Instruction: ' + alert.info.instruction || '',
-                                            'Category: ' + this.getCategoryDescription(alert.info.category),
-                                            'Event: ' + this.getEventDescription(alert.info.event),
-                                            'Urgency: ' + (alert.info.urgency || 'Unknown'),
-                                            'Severity: ' + (alert.info.severity || 'Unknown'),
-                                            'Certainty: ' + (alert.info.certainty || 'Unknown'),
-                                            'Response: ' + (alert.info.responseType || 'Unknown'),
-                                            'Sent (NZ): ' + sentLocal,
-                                            ...(onsetUTC ? ['Onset (NZ): ' + onsetLocal] : []),
-                                            ...(expiresUTC ? ['Expires (NZ): ' + expiresLocal] : []),
-                                            'Sent (UTC): ' + sentUTC,
-                                            ...(onsetUTC ? ['Onset (UTC): ' + onsetUTC] : []),
-                                            ...(expiresUTC ? ['Expires (UTC): ' + expiresUTC] : []),
-                                            ...(alert.signature ? [
-                                                '',
-                                                'Digital Signature',
-                                                'Name: ' + (alert.signature.subject || 'Unknown'),
-                                                'Issuer: ' + (alert.signature.issuer || 'Unknown'),
-                                                'Valid Until: ' + (alert.signature.validUntil || 'Unknown'),
-                                                'Fingerprint: ' + (alert.signature.fingerprint || 'Unknown')
-                                            ] : [])
-                                        ].filter(r => r.trim()).join('\n'),
-                                        ...(alert.info.web ? {
-                                            links: [{
-                                                uid: polygonId,
-                                                relation: 'r-u',
-                                                mime: 'text/html',
-                                                url: alert.info.web,
-                                                remarks: 'CAP Alert Details'
-                                            }]
-                                        } : {}),
-                                        ...(alert.info.colorCode ? {
-                                            stroke: alert.info.colorCode,
-                                            'stroke-opacity': 0.5,
-                                            'stroke-width': 3,
-                                            'stroke-style': 'solid',
-                                            'fill-opacity': 0.4,
-                                            fill: alert.info.colorCode
-                                        } : {}),
-                                        archived: false
-                                    },
-                                    geometry: polygonGeometry
-                                };
-                                
-                                console.log(`Adding polygon feature: ${polygonId} - ${alert.info.headline}`);
-                                fc.features.push(polygonFeature);
-                                
-                                // Add center point with icon
-                                const centroid = this.calculatePolygonCentroid(coordinates);
-                                console.log(`Adding center point for ${polygonId} at [${centroid[0]}, ${centroid[1]}]`);
-                                const centerFeature = {
-                                    id: `${polygonId}-center`,
-                                    type: 'Feature' as const,
-                                    properties: {
-                                        callsign: alert.info.headline || 'CAP Alert',
-                                        type: 'a-f-X-i',
-                                        time: new Date(alert.sent).toISOString(),
-                                        start: alert.info.onset ? new Date(alert.info.onset).toISOString() : new Date(alert.sent).toISOString(),
-                                        stale: alertStale(alert.info.expires, alert.sent),
-                                        icon: this.getEventIcon(alert.info.event, alert.info.category, alert.info.severity, alert.info.headline),
-                                        metadata: {
-                                            ...polygonFeature.properties.metadata,
-                                            isCenter: true
-                                        },
-                                        remarks: polygonFeature.properties.remarks,
-                                        ...(alert.info.web ? {
-                                            links: [{
-                                                uid: `${polygonId}-center`,
-                                                relation: 'r-u',
-                                                mime: 'text/html',
-                                                url: alert.info.web,
-                                                remarks: 'CAP Alert Details'
-                                            }]
-                                        } : {}),
-                                        archived: false
-                                    },
-                                    geometry: {
-                                        type: 'Point' as const,
-                                        coordinates: centroid
-                                    }
-                                };
-                                fc.features.push(centerFeature);
-                            }
-                        }
-                        continue; // Skip the rest of the processing for this alert
-                    } catch (error) {
-                        console.warn(`Invalid polygon data for alert ${alert.identifier}:`, error instanceof Error ? error.message : 'Unknown error');
-                    }
-                } else if (alert.info.area.circle) {
-                    const circleData = this.parseCircleString(alert.info.area.circle);
-                    if (circleData) {
-                        geometry = {
-                            type: 'Point',
-                            coordinates: circleData.center
-                        };
-                    }
-                }
-
-                // If no geometry, create a point at center of NZ as fallback
-                if (!geometry) {
-                    geometry = {
-                        type: 'Point',
-                        coordinates: [174.0, -41.0] // Approximate center of New Zealand
-                    };
-                }
-
-                // Handle circle or point geometry
-                const baseStyle = alert.info.colorCode ? {
-                    stroke: alert.info.colorCode,
-                    'stroke-opacity': 0.5019607843137255,
-                    'stroke-width': 3,
-                    'stroke-style': 'solid',
-                    'fill-opacity': 0.5019607843137255,
-                    fill: alert.info.colorCode
-                } : {};
-
-                const feature = {
-                    id: alert.identifier,
-                    type: 'Feature' as const,
-                    properties: {
-                        callsign: alert.info.headline || 'CAP Alert',
-                        type: 'a-f-X-i',
-                        time: new Date(alert.sent).toISOString(),
-                        start: alert.info.onset ? new Date(alert.info.onset).toISOString() : new Date(alert.sent).toISOString(),
-                        stale: alert.info.expires ? new Date(alert.info.expires).toISOString() : undefined,
-                        icon: this.getEventIcon(alert.info.event, alert.info.category, alert.info.severity, alert.info.headline),
-                        metadata: {
-                            sender: alert.sender,
-                            sentUTC,
-                            sentLocal,
-                            status: alert.status,
-                            msgType: alert.msgType,
-                            scope: alert.scope,
-                            category: alert.info.category,
-                            event: alert.info.event,
-                            urgency: alert.info.urgency,
-                            severity: alert.info.severity,
-                            certainty: alert.info.certainty,
-                            senderName: alert.info.senderName,
-                            headline: alert.info.headline,
-                            description: alert.info.description,
-                            instruction: alert.info.instruction,
-                            responseType: alert.info.responseType,
-                            ...(onsetUTC ? { onsetUTC, onsetLocal } : {}),
-                            ...(expiresUTC ? { expiresUTC, expiresLocal } : {}),
-                            web: alert.info.web,
-                            areaDesc: alert.info.area.areaDesc
-                        },
-                        remarks: [
-                            'Description: ' + alert.info.description || '',
-                            'Instruction: ' + alert.info.instruction || '',
-                            'Category: ' + this.getCategoryDescription(alert.info.category),
-                            'Event: ' + this.getEventDescription(alert.info.event),
-                            'Urgency: ' + (alert.info.urgency || 'Unknown'),
-                            'Severity: ' + (alert.info.severity || 'Unknown'),
-                            'Certainty: ' + (alert.info.certainty || 'Unknown'),
-                            'Response: ' + (alert.info.responseType || 'Unknown'),
-                            'Sent (NZ): ' + sentLocal,
-                            ...(onsetUTC ? ['Onset (NZ): ' + onsetLocal] : []),
-                            ...(expiresUTC ? ['Expires (NZ): ' + expiresLocal] : []),
-                            'Sent (UTC): ' + sentUTC,
-                            ...(onsetUTC ? ['Onset (UTC): ' + onsetUTC] : []),
-                            ...(expiresUTC ? ['Expires (UTC): ' + expiresUTC] : []),
-                            ...(alert.signature ? [
-                                '',
-                                'Digital Signature',
-                                'Name: ' + (alert.signature.subject || 'Unknown'),
-                                'Issuer: ' + (alert.signature.issuer || 'Unknown'),
-                                'Valid Until: ' + (alert.signature.validUntil || 'Unknown'),
-                                'Fingerprint: ' + (alert.signature.fingerprint || 'Unknown')
-                            ] : [])
-                        ].filter(r => r.trim()).join('\n'),
-                        ...(alert.info.web ? {
-                            links: [{
-                                uid: alert.identifier,
-                                relation: 'r-u',
-                                mime: 'text/html',
-                                url: alert.info.web,
-                                remarks: 'CAP Alert Details'
-                            }]
-                        } : {}),
-                        style: baseStyle,
-                        archived: false
-                    },
-                    geometry
-                };
-
-                console.log(`Adding feature: ${alert.identifier} (${geometry.type}) - ${alert.info.headline}`);
-                fc.features.push(feature);
+                this.logSignature(alert, signatures);
+                alerts.push(alert);
             } catch (error) {
-                console.error(`Error processing CAP alert ${alertUrl}:`, error);
+                console.error(`Error reading CAP alert ${alertUrl}:`, error);
             }
         }
-
+        const { current, replaced } = inForce(alerts);
+        for (const alert of alerts) {
+            const reason = skipReason(alert);
+            if (reason) console.log(`Skipping alert ${alert.identifier}: ${reason}`);
+            else if (replaced.includes(alert.identifier)) console.log(`Skipping alert ${alert.identifier}: replaced by a later message`);
+        }
+        const fc = {
+            type: 'FeatureCollection' as const,
+            features: [] as AlertFeature[]
+        };
+        for (const alert of current) {
+            try {
+                const infos = activeInfos(alert, now);
+                if (infos.length === 0) {
+                    console.log(`Skipping expired alert ${alert.identifier}`);
+                    continue;
+                }
+                fc.features.push(...this.alertFeatures(alert, { infos, now, feed: feedMeta }));
+            } catch (error) {
+                console.error(`Error processing CAP alert ${alert.identifier}:`, error);
+            }
+        }
         console.log(`ok - obtained ${fc.features.length} CAP-NZ features`);
         await this.submit({ ...fc, schema: OUTPUT_SCHEMA_ID });
     }
 }
-
 await local(await Task.init(import.meta.url), import.meta.url);
 export async function handler(event: Event = {}) {
     return await internal(await Task.init(import.meta.url), event);
