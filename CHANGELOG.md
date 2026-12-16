@@ -9,6 +9,10 @@
 - :tada: when adding new features
 
 ## Version History
+### v1.5.1
+- :bug: Add the `<cap>` element to the polygon marker of an alert as well as to its centre point. The element was on the centre point only, so the Alert tab of [cloudtak-plugin-capnz](https://github.com/TAK-NZ/cloudtak-plugin-capnz) showed when the small icon was selected but not when the polygon was, which is the larger target on the map and showed only Details and Debug. The polygon is still an invisible, expiring marker and unchanged otherwise. Each polygon of an alert now carries a copy of the element (an alert with 46 polygons sends 46 more), and ATAK ignores it. A polygon gets the tab on the next run, which replaces the markers
+- :white_check_mark: The tests that the polygon has no element now check that the polygon and the centre point both carry it
+- :arrow_up: Update transitive dependencies within their ranges (`npm update`). `npm audit` reports 0 vulnerabilities
 ### v1.5.0
 - :bug: Read every `<info>`, `<area>`, `<polygon>`, `<circle>`, `<parameter>`, `<eventCode>` and `<category>` of an alert. The task read one `<info>` and one `<area>` as an object, but the XML parser returns a list when a block is repeated, so an alert with an English and a Māori `<info>` (the CAP-NZ technical standard recommends it), or with several areas, lost its category, its text, its times and its area. The markers are made from the English `<info>`, or the first when there is none, and every polygon of every area of it is a marker
 - :bug: Only an alert whose `<status>` is `Actual` is shown. A `Test`, `Exercise` or `Draft` is not a warning, and MetService's CAP Feed User Guide says to ignore them

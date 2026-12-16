@@ -458,22 +458,23 @@ test('MetService: a polygon marker and a centre point, styled in the alert\'s co
     assert.deepEqual(centre.properties.links, [{ uid: centre.id, relation: 'r-u', mime: 'text/html', url: 'https://metservice.com/warnings/home', remarks: 'CAP Alert Details' }]);
 });
 
-test('the element is on the centre point, which can be selected, and not on the invisible polygon marker', async () => {
+test('the element is on the polygon marker and on the centre point, since either can be selected', async () => {
     const [polygon, centre] = await featuresOf(METSERVICE, new Date('2026-04-17T09:00:00Z'));
-    assert.equal('extensions' in polygon.properties, false);
-    const element = (centre.properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap;
-    assert.equal(element._attributes.version, CAP_ELEMENT_VERSION);
-    assert.equal(element._attributes.channel, 'A feed');
+    for (const feature of [polygon, centre]) {
+        const element = (feature.properties.extensions as { cap: { _attributes: Record<string, unknown> } }).cap;
+        assert.equal(element._attributes.version, CAP_ELEMENT_VERSION, feature.id);
+        assert.equal(element._attributes.channel, 'A feed', feature.id);
+    }
 });
 
-test('NEMA: 46 polygons are 92 features, each centre with the same element and the colour of the severity', async () => {
+test('NEMA: 46 polygons are 92 features, each polygon and centre with the same element and the colour of the severity', async () => {
     const features = await featuresOf(NEMA, new Date('2025-07-30T05:00:00Z'));
     assert.equal(features.length, 92);
     const centres = features.filter(f => f.id.endsWith('-center'));
     assert.equal(centres.length, 46);
     assert.deepEqual(features.filter(f => f.geometry.type === 'Polygon').map(f => f.id).slice(0, 2), ['2.49.0.0.554.2.403.403-0', '2.49.0.0.554.2.403.403-1']);
     const first = JSON.stringify(centres[0].properties.extensions);
-    assert.ok(centres.every(c => JSON.stringify(c.properties.extensions) === first));
+    assert.ok(features.every(f => JSON.stringify(f.properties.extensions) === first), 'every polygon and every centre has the element');
     const polygon = features[0];
     assert.equal(polygon.properties.fill, '#FF181E');
     assert.equal(polygon.properties.start, '2025-07-30T04:13:11.000Z', 'with no onset, the alert is effective from its effective time');

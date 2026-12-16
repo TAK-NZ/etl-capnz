@@ -561,8 +561,8 @@ export default class Task extends ETL {
     }
     /**
      * The features of one alert. Each polygon of the info blocks of the language the markers are made from is an invisible,
-     * expiring polygon marker and a centre point that carries the icon. The `<cap>` element is on the centre point, which is the
-     * one that can be selected, and holds every info block of the alert (so every language), whichever polygon is selected.
+     * expiring polygon marker and a centre point that carries the icon. The `<cap>` element is on both, since either can be selected
+     * (the polygon is the larger target on the map), and holds every info block of the alert (so every language), whichever polygon is selected.
      * An alert without a polygon is a point, at the centre of its first circle, else at the centre of New Zealand.
      */
     alertFeatures(alert: CapAlert, ctx: { infos: CapInfo[]; now: Date; feed?: { title?: string; rights?: string } }): AlertFeature[] {
@@ -636,6 +636,7 @@ export default class Task extends ETL {
                 properties: {
                     ...properties,
                     ...HIDDEN_MARKER_PROPERTIES,
+                    extensions: { cap: element },
                     ...link(id, info),
                     ...(colour ? { stroke: colour, 'stroke-opacity': 0.5, 'stroke-width': 3, 'stroke-style': 'solid', 'fill-opacity': 0.4, fill: colour } : {})
                 },
