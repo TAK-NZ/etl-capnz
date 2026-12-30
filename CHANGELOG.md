@@ -9,6 +9,10 @@
 - :tada: when adding new features
 
 ## Version History
+### v1.5.2
+- :arrow_up: Update `@tak-ps/node-cot` from 14.65.1 to 14.69.0 (a direct dependency, `^14.69.0`)
+- :arrow_up: Update `@tak-ps/etl` to ^11.6.0, `fast-xml-parser` to ^5.12.2, `tsx` to ^4.23.18 and `typescript-eslint` to ^8.79.0, and `minimatch` within its range to clear an advisory. TypeScript stays on 6.x, because `typescript-eslint` supports `<6.1.0`. `npm audit` and `npm audit --omit=dev` report 0 vulnerabilities
+- :rocket: The Docker image is built on `nodejs:26` (was 24), and the Lint and Deploy workflows run Node 26 (was 22), as etl-aprs does
 ### v1.5.1
 - :bug: Add the `<cap>` element to the polygon marker of an alert as well as to its centre point. The element was on the centre point only, so the Alert tab of [cloudtak-plugin-capnz](https://github.com/TAK-NZ/cloudtak-plugin-capnz) showed when the small icon was selected but not when the polygon was, which is the larger target on the map and showed only Details and Debug. The polygon is still an invisible, expiring marker and unchanged otherwise. Each polygon of an alert now carries a copy of the element (an alert with 46 polygons sends 46 more), and ATAK ignores it. A polygon gets the tab on the next run, which replaces the markers
 - :white_check_mark: The tests that the polygon has no element now check that the polygon and the centre point both carry it
