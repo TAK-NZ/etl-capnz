@@ -13,6 +13,7 @@
 
 - :bug: An alert whose onset is still to come is no longer greyed out in ATAK. The CoT `start` of its markers was the onset. ATAK keeps a marker for 1.5 x (`stale` - `start`) from when it receives it, and a CloudTAK layer mapping with a short `stale` (120 seconds on the Demo layer) put `stale` before `start`, which counts as zero. `start` is now the time of the run. The onset is still in the remarks, the metadata and the `<cap>` element
 - :arrow_up: Update `@tak-ps/node-cot` from 14.69.0 to 14.72.0, and transitive dependencies within their ranges (`npm update`). TypeScript stays on 6.x. `npm audit` and `npm audit --omit=dev` report 0 vulnerabilities
+- :pencil2: Update the licence notice in the README
 
 ### v1.5.2
 - :arrow_up: Update `@tak-ps/node-cot` from 14.65.1 to 14.69.0 (a direct dependency, `^14.69.0`)
