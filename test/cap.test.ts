@@ -453,7 +453,9 @@ test('MetService: a polygon marker and a centre point, styled in the alert\'s co
     assert.equal(polygon.properties.icon, undefined, 'a polygon marker with an icon would be moved to another group by ATAK');
     assert.equal(polygon.properties.fill, '#FF8918');
     assert.equal(polygon.properties.stale, '2026-04-18T17:00:00.000Z');
-    assert.equal(polygon.properties.start, '2026-04-17T22:00:00.000Z', 'the alert starts at its onset');
+    assert.equal(polygon.properties.start, '2026-04-17T09:00:00.000Z', 'the CoT starts when it is published, not at the onset');
+    assert.equal(centre.properties.start, '2026-04-17T09:00:00.000Z');
+    assert.equal((centre.properties.metadata as { onsetUTC: string }).onsetUTC, '2026-04-17T22:00:00.000Z', 'the onset is still told');
     assert.match(String(centre.properties.icon), /HeavyRain/);
     assert.deepEqual(centre.properties.links, [{ uid: centre.id, relation: 'r-u', mime: 'text/html', url: 'https://metservice.com/warnings/home', remarks: 'CAP Alert Details' }]);
 });
@@ -477,7 +479,7 @@ test('NEMA: 46 polygons are 92 features, each polygon and centre with the same e
     assert.ok(features.every(f => JSON.stringify(f.properties.extensions) === first), 'every polygon and every centre has the element');
     const polygon = features[0];
     assert.equal(polygon.properties.fill, '#FF181E');
-    assert.equal(polygon.properties.start, '2025-07-30T04:13:11.000Z', 'with no onset, the alert is effective from its effective time');
+    assert.equal(polygon.properties.start, '2025-07-30T05:00:00.000Z');
     assert.equal(polygon.properties.stale, '2025-07-30T16:13:11.000Z');
 });
 
