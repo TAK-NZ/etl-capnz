@@ -581,7 +581,11 @@ export default class Task extends ETL {
                     callsign: info.headline || 'CAP Alert',
                     type: 'a-f-X-i',
                     time: sentUTC,
-                    start: new Date(info.onset ?? info.effective ?? alert.sent).toISOString(),
+                    // The time of this run, not the onset. ATAK keeps a marker for 1.5 x (stale - start) from
+                    // when it receives it, not until `stale`, and counts a negative value as zero. A start at a
+                    // future onset with the short stale of a CloudTAK layer mapping greys the marker out at once.
+                    // The onset stays in the remarks, the metadata and the <cap> element
+                    start: now.toISOString(),
                     stale: alertStale(info.expires, alert.sent),
                     metadata: {
                         sender: alert.sender,
